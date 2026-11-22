@@ -1,0 +1,9 @@
+plastic_bottle
+plastic_packaging
+glass
+glass_waste
+metal_can
+other_waste
+plastic
+carton_packaging
+disposable_container

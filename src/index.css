@@ -1,0 +1,33 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --hg-forest: #263F35;
+    --hg-sage: #607565;
+    --hg-moss: #AAB5A0;
+    --hg-mist: #EAE9DD;
+    --hg-cream: #F7F5ED;
+    --hg-earth: #B78D68;
+  }
+
+  html {
+    background-color: #F7F5ED;
+    color: #263F35;
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background-color: #F7F5ED;
+    color: #263F35;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}

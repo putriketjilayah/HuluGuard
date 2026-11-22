@@ -1,16 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildQrPairingPayload,
   computeHikerCrossMountainStats,
   detectSyncConflict,
+  formatSignedPoints,
   generateUniversalHikerId,
   generateUuid,
-  isQrSessionValid,
   maskPhoneNumber,
   normalizePhoneE164,
 } from './hikerDomain';
-import type { ExpeditionRecord, QrLoginSession } from '../types/huluguard';
+import type { ExpeditionRecord } from '../types/huluguard';
 
 test('UUID and Universal Hiker ID stay distinct and properly formatted', () => {
   const uuid = generateUuid();
@@ -31,25 +30,12 @@ test('Phone normalization outputs E.164 and masks full number cleanly', () => {
   assert.equal(maskPhoneNumber('+6281234567890'), '+628 •••• 890');
 });
 
-test('QR pairing payload excludes secrets/phone numbers and respects expiration & single-use', () => {
-  const session: QrLoginSession = {
-    session_id: '11111111-1111-4111-8111-111111111111',
-    nonce: 'nonce-single-use-abc',
-    device_label: 'Mobile Web',
-    created_at: '2026-11-21T00:00:00.000Z',
-    expires_at: '2026-11-21T00:02:00.000Z',
-    status: 'PENDING',
-  };
-
-  const payload = JSON.parse(buildQrPairingPayload(session));
-  assert.equal(payload.session_id, session.session_id);
-  assert.equal(payload.phone_number, undefined);
-  assert.equal(payload.otp, undefined);
-  assert.equal(payload.access_token, undefined);
-
-  assert.equal(isQrSessionValid(session, Date.parse('2026-11-21T00:01:00.000Z')), true);
-  assert.equal(isQrSessionValid(session, Date.parse('2026-11-21T00:03:00.000Z')), false);
-  assert.equal(isQrSessionValid({ ...session, status: 'CONSUMED' }, Date.parse('2026-11-21T00:01:00.000Z')), false);
+test('formatSignedPoints formats positive, zero, and negative points cleanly', () => {
+  assert.equal(formatSignedPoints(10), '+10');
+  assert.equal(formatSignedPoints(15), '+15');
+  assert.equal(formatSignedPoints(0), '0');
+  assert.equal(formatSignedPoints(-5), '-5');
+  assert.equal(formatSignedPoints(-50), '-50');
 });
 
 test('Officer verification decisions are never silently overwritten during sync', () => {
@@ -73,10 +59,13 @@ test('Officer verification decisions are never silently overwritten during sync'
   assert.equal(conflict.preserveOfficerDecision, true);
 });
 
-test('Multi-mountain expeditions aggregate per individual hiker UUID only', () => {
+test('Multi-mountain expeditions aggregate per individual hiker UUID only including negative points', () => {
   const hikerUuid = 'aaaa1111-1111-4111-8111-111111111111';
   const otherUuid = 'bbbb2222-2222-4222-8222-222222222222';
-  const base: Omit<ExpeditionRecord, 'id' | 'hiker_uuid' | 'mountain_id' | 'points_earned' | 'sync_status'> = {
+  const base: Omit<
+    ExpeditionRecord,
+    'id' | 'hiker_uuid' | 'mountain_id' | 'points_earned' | 'sync_status'
+  > = {
     hiker_id: 'HK-7K2M9P',
     hiker_name: 'Raka',
     trail_id: 't1',
@@ -96,13 +85,13 @@ test('Multi-mountain expeditions aggregate per individual hiker UUID only', () =
 
   const records: ExpeditionRecord[] = [
     { ...base, id: '1', hiker_uuid: hikerUuid, mountain_id: 'MT-1', points_earned: 10, sync_status: 'SYNCED' },
-    { ...base, id: '2', hiker_uuid: hikerUuid, mountain_id: 'MT-2', points_earned: 15, sync_status: 'PENDING_SYNC' },
+    { ...base, id: '2', hiker_uuid: hikerUuid, mountain_id: 'MT-2', points_earned: -5, sync_status: 'PENDING_SYNC' },
     { ...base, id: '3', hiker_uuid: otherUuid, mountain_id: 'MT-3', points_earned: 50, sync_status: 'SYNCED' },
   ];
 
   const stats = computeHikerCrossMountainStats(hikerUuid, records);
   assert.equal(stats.totalExpeditions, 2);
   assert.equal(stats.uniqueMountainsCount, 2);
-  assert.equal(stats.totalPoints, 25);
+  assert.equal(stats.totalPoints, 5);
   assert.equal(stats.pendingSyncCount, 1);
 });

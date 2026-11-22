@@ -1,24 +1,25 @@
 import React from 'react';
-import { ClipboardCheck, MapPin, ShieldCheck } from 'lucide-react';
+import { ClipboardCheck, Mountain, Settings, ShieldCheck } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
 import type {
   AppPage,
-  AppSettings,
   ExpeditionRecord,
-  HotspotReport,
+  MountainRegistry,
+  OfficerSession,
 } from '../types/huluguard';
+import { getCatalogCompletenessStats } from '../utils/mountainCatalogDomain';
 
 interface OfficerHomeProps {
   expeditions: ExpeditionRecord[];
-  hotspots?: HotspotReport[];
-  settings: AppSettings;
+  mountainCatalog: MountainRegistry[];
+  officerSession: OfficerSession;
   onNavigate: (page: AppPage) => void;
 }
 
 export const OfficerHome: React.FC<OfficerHomeProps> = ({
   expeditions,
-  hotspots = [],
-  settings,
+  mountainCatalog,
+  officerSession,
   onNavigate,
 }) => {
   const { t, formatNumber } = useI18n();
@@ -38,14 +39,7 @@ export const OfficerHome: React.FC<OfficerHomeProps> = ({
     (e) => e.sync_status === 'CONFLICT_REVIEW'
   ).length;
 
-  const hotspotReportedCount = hotspots.filter((h) => h.status === 'dilaporkan').length;
-  const hotspotSevereActiveCount = hotspots.filter(
-    (h) => h.tingkat_keparahan === 'parah' && h.status !== 'bersih'
-  ).length;
-  const hotspotOnlineQueueCount = hotspots.filter(
-    (h) => Boolean(h.ai_analysis?.perlu_verifikasi_online)
-  ).length;
-  const hotspotCleanedCount = hotspots.filter((h) => h.status === 'bersih').length;
+  const catalogStats = getCatalogCompletenessStats(mountainCatalog);
 
   return (
     <div className="space-y-8">
@@ -68,9 +62,11 @@ export const OfficerHome: React.FC<OfficerHomeProps> = ({
               {t('home.officerIdLabel')}
             </div>
             <div className="text-base font-mono font-bold text-[#263F35]">
-              {settings.officer_id}
+              {officerSession.officer_id}
             </div>
-            <div className="text-xs text-[#3E5246]">{settings.officer_name}</div>
+            <div className="text-xs text-[#3E5246]">
+              {officerSession.officer_name} · {officerSession.post_name}
+            </div>
           </div>
         </div>
 
@@ -117,49 +113,49 @@ export const OfficerHome: React.FC<OfficerHomeProps> = ({
 
           <button
             type="button"
-            onClick={() => onNavigate('peta')}
+            onClick={() => onNavigate('pengaturan')}
             className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-4 py-2.5 text-sm font-medium text-[#263F35] transition-colors hover:bg-[#EAE9DD]"
           >
-            <MapPin className="h-4 w-4" aria-hidden="true" />
-            <span>{t('nav.map')}</span>
+            <Settings className="h-4 w-4" aria-hidden="true" />
+            <span>{t('home.openCatalogAdminBtn')}</span>
           </button>
         </div>
       </section>
 
-      {/* Stage 6: Watershed Hotspot & Pilot Audit Overview */}
+      {/* National Mountain Catalog Summary */}
       <section className="rounded-2xl border border-[#263F35]/12 bg-[#F7F5ED] p-6 space-y-4">
         <div className="flex items-center gap-2 text-base font-semibold text-[#263F35]">
-          <MapPin className="h-4 w-4 text-[#607565]" aria-hidden="true" />
-          <h2>{t('home.officerHotspotSectionTitle')}</h2>
+          <Mountain className="h-4 w-4 text-[#607565]" aria-hidden="true" />
+          <h2>{t('home.catalogSectionTitle')}</h2>
         </div>
 
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="rounded-xl border border-[#263F35]/10 bg-[#EAE9DD]/45 p-3.5">
-            <div className="text-xs text-[#607565]">{t('home.officerHotspotsReported')}</div>
+            <div className="text-xs text-[#607565]">{t('home.catalogMountainsLabel')}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums text-[#263F35]">
-              {formatNumber(hotspotReportedCount)}
+              {formatNumber(catalogStats.totalMountains)}
             </div>
           </div>
           <div className="rounded-xl border border-[#263F35]/10 bg-[#EAE9DD]/45 p-3.5">
-            <div className="text-xs text-[#607565]">{t('home.officerHotspotsSevere')}</div>
+            <div className="text-xs text-[#607565]">{t('home.catalogTrailsLabel')}</div>
+            <div className="mt-1 text-xl font-semibold tabular-nums text-[#263F35]">
+              {formatNumber(catalogStats.totalTrails)}
+            </div>
+          </div>
+          <div className="rounded-xl border border-[#263F35]/10 bg-[#EAE9DD]/45 p-3.5">
+            <div className="text-xs text-[#607565]">{t('home.catalogClosedLabel')}</div>
             <div
               className={`mt-1 text-xl font-semibold tabular-nums ${
-                hotspotSevereActiveCount > 0 ? 'text-[#8C3B2B]' : 'text-[#263F35]'
+                catalogStats.closedTrails > 0 ? 'text-[#8C3B2B]' : 'text-[#263F35]'
               }`}
             >
-              {formatNumber(hotspotSevereActiveCount)}
+              {formatNumber(catalogStats.closedTrails)}
             </div>
           </div>
           <div className="rounded-xl border border-[#263F35]/10 bg-[#EAE9DD]/45 p-3.5">
-            <div className="text-xs text-[#607565]">{t('home.officerHotspotsOnlineQueue')}</div>
+            <div className="text-xs text-[#607565]">{t('home.catalogUnverifiedLabel')}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums text-[#8C623D]">
-              {formatNumber(hotspotOnlineQueueCount)}
-            </div>
-          </div>
-          <div className="rounded-xl border border-[#263F35]/10 bg-[#EAE9DD]/45 p-3.5">
-            <div className="text-xs text-[#607565]">{t('home.officerHotspotsCleaned')}</div>
-            <div className="mt-1 text-xl font-semibold tabular-nums text-[#263F35]">
-              {formatNumber(hotspotCleanedCount)}
+              {formatNumber(catalogStats.unknownTrails)}
             </div>
           </div>
         </div>

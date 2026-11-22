@@ -1,3 +1,4 @@
+import { MOUNTAIN_REGISTRY } from '../constants/mountains';
 import {
   DEFAULT_APP_SETTINGS,
   DEMO_CHECKIN_ITEMS,
@@ -6,7 +7,6 @@ import {
   DEMO_EXPECTED_WASTE,
   DEMO_EXPEDITIONS,
   DEMO_HIKERS,
-  DEMO_HOTSPOTS,
   DEMO_PHONES,
   DEMO_POINT_LEDGER,
   DEMO_SESSION,
@@ -23,6 +23,8 @@ import type {
   HikerPhone,
   HikerProfile,
   HotspotReport,
+  MountainCatalogAuditEntry,
+  MountainRegistry,
   PointLedgerEntry,
   SyncLogEntry,
   SyncQueueItem,
@@ -31,7 +33,7 @@ import type {
 } from '../types/huluguard';
 
 const DB_NAME = 'huluguard_offline_db';
-const DB_VERSION = 5;
+const DB_VERSION = 6;
 
 const STORES = {
   HIKERS: 'hikers',
@@ -44,11 +46,13 @@ const STORES = {
   DESCENT_WASTE: 'descent_waste',
   VERIFICATIONS: 'verifications',
   POINT_LEDGER: 'point_ledger',
-  HOTSPOTS: 'hotspots',
+  HOTSPOTS: 'hotspots', // Kept only for non-destructive schema migration of older clients
   SYNC_QUEUE: 'sync_queue',
   SYNC_LOGS: 'sync_logs',
   SETTINGS: 'settings',
   SESSIONS: 'sessions',
+  MOUNTAIN_CATALOG: 'mountain_catalog',
+  CATALOG_AUDITS: 'catalog_audits',
 } as const;
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -121,6 +125,12 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORES.SESSIONS)) {
         db.createObjectStore(STORES.SESSIONS, { keyPath: 'session_id' });
       }
+      if (!db.objectStoreNames.contains(STORES.MOUNTAIN_CATALOG)) {
+        db.createObjectStore(STORES.MOUNTAIN_CATALOG, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORES.CATALOG_AUDITS)) {
+        db.createObjectStore(STORES.CATALOG_AUDITS, { keyPath: 'id' });
+      }
     };
 
     request.onsuccess = () => resolve(request.result);
@@ -171,10 +181,11 @@ export interface FullStoreSnapshot {
   descentWaste: DescentWasteItem[];
   verifications: VerificationRecord[];
   pointLedger: PointLedgerEntry[];
-  hotspots: HotspotReport[];
   syncQueue: SyncQueueItem[];
   syncLogs: SyncLogEntry[];
   activeSession: AuthSession | null;
+  mountainCatalog: MountainRegistry[];
+  catalogAudits: MountainCatalogAuditEntry[];
 }
 
 export async function initializeOfflineStore(): Promise<FullStoreSnapshot> {
@@ -194,8 +205,8 @@ export async function initializeOfflineStore(): Promise<FullStoreSnapshot> {
         STORES.DESCENT_WASTE,
         STORES.VERIFICATIONS,
         STORES.POINT_LEDGER,
-        STORES.HOTSPOTS,
         STORES.SYNC_QUEUE,
+        STORES.MOUNTAIN_CATALOG,
       ],
       'readwrite'
     );
@@ -209,7 +220,7 @@ export async function initializeOfflineStore(): Promise<FullStoreSnapshot> {
     for (const dw of DEMO_DESCENT_WASTE) tx.objectStore(STORES.DESCENT_WASTE).put(dw);
     for (const v of DEMO_VERIFICATIONS) tx.objectStore(STORES.VERIFICATIONS).put(v);
     for (const pl of DEMO_POINT_LEDGER) tx.objectStore(STORES.POINT_LEDGER).put(pl);
-    for (const hs of DEMO_HOTSPOTS) tx.objectStore(STORES.HOTSPOTS).put(hs);
+    for (const m of MOUNTAIN_REGISTRY) tx.objectStore(STORES.MOUNTAIN_CATALOG).put(m);
 
     tx.objectStore(STORES.SYNC_QUEUE).put({
       id: '99999999-aaaa-4999-8999-000000000001',
@@ -224,58 +235,19 @@ export async function initializeOfflineStore(): Promise<FullStoreSnapshot> {
 
     await txDone(tx);
   } else {
-    // Seed Stage 2/3/4/Hotspot demo items once if upgrading an earlier DB with demo_seeded
-    const txCheck = db.transaction(
-      [STORES.CHECKIN_ITEMS, STORES.VERIFICATIONS, STORES.POINT_LEDGER, STORES.HOTSPOTS],
-      'readonly'
+    // Ensure national mountain catalog is seeded when upgrading from DB_VERSION < 6
+    const txCheck = db.transaction([STORES.MOUNTAIN_CATALOG], 'readonly');
+    const cachedMountains = await reqPromise<MountainRegistry[]>(
+      txCheck.objectStore(STORES.MOUNTAIN_CATALOG).getAll()
     );
-    const [existingCheckin, existingVerifications, existingLedger, existingHotspots] =
-      await Promise.all([
-        reqPromise<CheckinItem[]>(txCheck.objectStore(STORES.CHECKIN_ITEMS).getAll()),
-        reqPromise<VerificationRecord[]>(txCheck.objectStore(STORES.VERIFICATIONS).getAll()),
-        reqPromise<PointLedgerEntry[]>(txCheck.objectStore(STORES.POINT_LEDGER).getAll()),
-        reqPromise<HotspotReport[]>(txCheck.objectStore(STORES.HOTSPOTS).getAll()),
-      ]);
-    if (
-      existingSettings.demo_seeded &&
-      (existingCheckin.length === 0 ||
-        existingVerifications.length === 0 ||
-        existingLedger.length === 0 ||
-        existingHotspots.length === 0)
-    ) {
-      const txSeed = db.transaction(
-        [
-          STORES.CHECKIN_ITEMS,
-          STORES.EXPECTED_WASTE,
-          STORES.DESCENT_WASTE,
-          STORES.VERIFICATIONS,
-          STORES.POINT_LEDGER,
-          STORES.HOTSPOTS,
-        ],
-        'readwrite'
-      );
-      if (existingCheckin.length === 0) {
-        for (const ci of DEMO_CHECKIN_ITEMS) txSeed.objectStore(STORES.CHECKIN_ITEMS).put(ci);
-        for (const ew of DEMO_EXPECTED_WASTE) txSeed.objectStore(STORES.EXPECTED_WASTE).put(ew);
-        for (const dw of DEMO_DESCENT_WASTE) txSeed.objectStore(STORES.DESCENT_WASTE).put(dw);
-      }
-      if (existingVerifications.length === 0) {
-        for (const v of DEMO_VERIFICATIONS) txSeed.objectStore(STORES.VERIFICATIONS).put(v);
-      } else {
-        for (const v of DEMO_VERIFICATIONS) {
-          if (
-            v.verification_stage === 'DESCENT' &&
-            !existingVerifications.some((ev) => ev.id === v.id)
-          ) {
-            txSeed.objectStore(STORES.VERIFICATIONS).put(v);
-          }
+    if (cachedMountains.length < MOUNTAIN_REGISTRY.length) {
+      const existingIds = new Set(cachedMountains.map((m) => m.id));
+      const txSeed = db.transaction([STORES.MOUNTAIN_CATALOG], 'readwrite');
+      const store = txSeed.objectStore(STORES.MOUNTAIN_CATALOG);
+      for (const m of MOUNTAIN_REGISTRY) {
+        if (!existingIds.has(m.id)) {
+          store.put(m);
         }
-      }
-      if (existingLedger.length === 0) {
-        for (const pl of DEMO_POINT_LEDGER) txSeed.objectStore(STORES.POINT_LEDGER).put(pl);
-      }
-      if (existingHotspots.length === 0) {
-        for (const hs of DEMO_HOTSPOTS) txSeed.objectStore(STORES.HOTSPOTS).put(hs);
       }
       await txDone(txSeed);
     }
@@ -299,10 +271,11 @@ export async function loadAllStoreData(): Promise<FullStoreSnapshot> {
       STORES.DESCENT_WASTE,
       STORES.VERIFICATIONS,
       STORES.POINT_LEDGER,
-      STORES.HOTSPOTS,
       STORES.SYNC_QUEUE,
       STORES.SYNC_LOGS,
       STORES.SESSIONS,
+      STORES.MOUNTAIN_CATALOG,
+      STORES.CATALOG_AUDITS,
     ],
     'readonly'
   );
@@ -319,10 +292,11 @@ export async function loadAllStoreData(): Promise<FullStoreSnapshot> {
     descentWaste,
     verifications,
     pointLedger,
-    hotspots,
     syncQueue,
     syncLogs,
     sessions,
+    mountainCatalog,
+    catalogAudits,
   ] = await Promise.all([
     reqPromise<AppSettings | undefined>(tx.objectStore(STORES.SETTINGS).get('app_settings')),
     reqPromise<HikerProfile[]>(tx.objectStore(STORES.HIKERS).getAll()),
@@ -335,10 +309,11 @@ export async function loadAllStoreData(): Promise<FullStoreSnapshot> {
     reqPromise<DescentWasteItem[]>(tx.objectStore(STORES.DESCENT_WASTE).getAll()),
     reqPromise<VerificationRecord[]>(tx.objectStore(STORES.VERIFICATIONS).getAll()),
     reqPromise<PointLedgerEntry[]>(tx.objectStore(STORES.POINT_LEDGER).getAll()),
-    reqPromise<HotspotReport[]>(tx.objectStore(STORES.HOTSPOTS).getAll()),
     reqPromise<SyncQueueItem[]>(tx.objectStore(STORES.SYNC_QUEUE).getAll()),
     reqPromise<SyncLogEntry[]>(tx.objectStore(STORES.SYNC_LOGS).getAll()),
     reqPromise<AuthSession[]>(tx.objectStore(STORES.SESSIONS).getAll()),
+    reqPromise<MountainRegistry[]>(tx.objectStore(STORES.MOUNTAIN_CATALOG).getAll()),
+    reqPromise<MountainCatalogAuditEntry[]>(tx.objectStore(STORES.CATALOG_AUDITS).getAll()),
   ]);
 
   return {
@@ -353,10 +328,14 @@ export async function loadAllStoreData(): Promise<FullStoreSnapshot> {
     descentWaste,
     verifications: verifications.sort((a, b) => b.verified_at.localeCompare(a.verified_at)),
     pointLedger: pointLedger.sort((a, b) => b.created_at.localeCompare(a.created_at)),
-    hotspots: hotspots.sort((a, b) => b.captured_at.localeCompare(a.captured_at)),
     syncQueue: syncQueue.sort((a, b) => b.created_at.localeCompare(a.created_at)),
     syncLogs: syncLogs.sort((a, b) => b.synced_at.localeCompare(a.synced_at)),
     activeSession: sessions[0] ?? null,
+    mountainCatalog:
+      mountainCatalog.length > 0
+        ? mountainCatalog.sort((a, b) => a.mountain_name.localeCompare(b.mountain_name))
+        : MOUNTAIN_REGISTRY,
+    catalogAudits: catalogAudits.sort((a, b) => b.created_at.localeCompare(a.created_at)),
   };
 }
 
@@ -555,7 +534,7 @@ export async function saveDescentVerification(params: {
 
   tx.objectStore(STORES.VERIFICATIONS).put(params.verification);
 
-  // Replace any prior ledger entry for this same expedition to stay idempotent
+  // Replace any prior ledger entry for this same expedition so initial scoring & revisions stay idempotent
   const ledgerStore = tx.objectStore(STORES.POINT_LEDGER);
   const existingLedger = await reqPromise<PointLedgerEntry[]>(ledgerStore.getAll());
   for (const entry of existingLedger) {
@@ -624,6 +603,104 @@ export async function deleteExpeditionRecord(expeditionId: string): Promise<void
   await txDone(tx);
 }
 
+export async function saveMountainCatalogCache(
+  mountains: MountainRegistry[],
+  audits: MountainCatalogAuditEntry[] = []
+): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction([STORES.MOUNTAIN_CATALOG, STORES.CATALOG_AUDITS], 'readwrite');
+  const mStore = tx.objectStore(STORES.MOUNTAIN_CATALOG);
+  mStore.clear();
+  for (const m of mountains) {
+    mStore.put(m);
+  }
+  const aStore = tx.objectStore(STORES.CATALOG_AUDITS);
+  for (const a of audits) {
+    aStore.put(a);
+  }
+  await txDone(tx);
+}
+
+export async function deleteHikerAccountLocal(hikerUuid: string): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(
+    [
+      STORES.HIKERS,
+      STORES.PHONES,
+      STORES.DEVICES,
+      STORES.SESSIONS,
+      STORES.EXPEDITIONS,
+      STORES.PHOTOS,
+      STORES.CHECKIN_ITEMS,
+      STORES.EXPECTED_WASTE,
+      STORES.DESCENT_WASTE,
+      STORES.VERIFICATIONS,
+      STORES.POINT_LEDGER,
+      STORES.SYNC_QUEUE,
+    ],
+    'readwrite'
+  );
+
+  tx.objectStore(STORES.HIKERS).delete(hikerUuid);
+  tx.objectStore(STORES.SESSIONS).clear();
+
+  const phoneStore = tx.objectStore(STORES.PHONES);
+  for (const p of await reqPromise<HikerPhone[]>(phoneStore.getAll())) {
+    if (p.hiker_id === hikerUuid) phoneStore.delete(p.id);
+  }
+
+  const devStore = tx.objectStore(STORES.DEVICES);
+  for (const d of await reqPromise<TrustedDevice[]>(devStore.getAll())) {
+    if (d.hiker_id === hikerUuid) devStore.delete(d.id);
+  }
+
+  const expStore = tx.objectStore(STORES.EXPEDITIONS);
+  const removedExpIds = new Set<string>();
+  for (const e of await reqPromise<ExpeditionRecord[]>(expStore.getAll())) {
+    if (e.hiker_uuid === hikerUuid) {
+      removedExpIds.add(e.id);
+      expStore.delete(e.id);
+    }
+  }
+
+  const photoStore = tx.objectStore(STORES.PHOTOS);
+  for (const p of await reqPromise<ExpeditionPhoto[]>(photoStore.getAll())) {
+    if (p.hiker_uuid === hikerUuid || removedExpIds.has(p.expedition_id)) photoStore.delete(p.id);
+  }
+
+  const checkinStore = tx.objectStore(STORES.CHECKIN_ITEMS);
+  for (const c of await reqPromise<CheckinItem[]>(checkinStore.getAll())) {
+    if (removedExpIds.has(c.expedition_id)) checkinStore.delete(c.id);
+  }
+
+  const expectedStore = tx.objectStore(STORES.EXPECTED_WASTE);
+  for (const ew of await reqPromise<ExpectedWasteItem[]>(expectedStore.getAll())) {
+    if (removedExpIds.has(ew.expedition_id)) expectedStore.delete(ew.id);
+  }
+
+  const descentStore = tx.objectStore(STORES.DESCENT_WASTE);
+  for (const dw of await reqPromise<DescentWasteItem[]>(descentStore.getAll())) {
+    if (removedExpIds.has(dw.expedition_id)) descentStore.delete(dw.id);
+  }
+
+  const verStore = tx.objectStore(STORES.VERIFICATIONS);
+  for (const v of await reqPromise<VerificationRecord[]>(verStore.getAll())) {
+    if (v.hiker_uuid === hikerUuid || removedExpIds.has(v.expedition_id)) verStore.delete(v.id);
+  }
+
+  const ledgerStore = tx.objectStore(STORES.POINT_LEDGER);
+  for (const l of await reqPromise<PointLedgerEntry[]>(ledgerStore.getAll())) {
+    if (l.hiker_uuid === hikerUuid || removedExpIds.has(l.expedition_id)) ledgerStore.delete(l.id);
+  }
+
+  const qStore = tx.objectStore(STORES.SYNC_QUEUE);
+  for (const q of await reqPromise<SyncQueueItem[]>(qStore.getAll())) {
+    if (q.record_id === hikerUuid || removedExpIds.has(q.record_id)) qStore.delete(q.id);
+  }
+
+  await txDone(tx);
+}
+
 export async function saveHotspotReport(
   hotspot: HotspotReport,
   queueItem?: SyncQueueItem
@@ -638,7 +715,6 @@ export async function saveHotspotReport(
 export async function persistSyncResult(params: {
   expeditions: ExpeditionRecord[];
   profiles: HikerProfile[];
-  hotspots?: HotspotReport[];
   queue: SyncQueueItem[];
   logs: SyncLogEntry[];
   settings: AppSettings;
@@ -648,7 +724,6 @@ export async function persistSyncResult(params: {
     [
       STORES.EXPEDITIONS,
       STORES.HIKERS,
-      STORES.HOTSPOTS,
       STORES.SYNC_QUEUE,
       STORES.SYNC_LOGS,
       STORES.SETTINGS,
@@ -657,7 +732,6 @@ export async function persistSyncResult(params: {
   );
   for (const e of params.expeditions) tx.objectStore(STORES.EXPEDITIONS).put(e);
   for (const h of params.profiles) tx.objectStore(STORES.HIKERS).put(h);
-  for (const hs of params.hotspots ?? []) tx.objectStore(STORES.HOTSPOTS).put(hs);
   for (const q of params.queue) tx.objectStore(STORES.SYNC_QUEUE).put(q);
   for (const l of params.logs) tx.objectStore(STORES.SYNC_LOGS).put(l);
   tx.objectStore(STORES.SETTINGS).put(params.settings);
@@ -680,7 +754,7 @@ export async function resetToDemoData(): Promise<void> {
   for (const dw of DEMO_DESCENT_WASTE) tx.objectStore(STORES.DESCENT_WASTE).put(dw);
   for (const v of DEMO_VERIFICATIONS) tx.objectStore(STORES.VERIFICATIONS).put(v);
   for (const pl of DEMO_POINT_LEDGER) tx.objectStore(STORES.POINT_LEDGER).put(pl);
-  for (const hs of DEMO_HOTSPOTS) tx.objectStore(STORES.HOTSPOTS).put(hs);
+  for (const m of MOUNTAIN_REGISTRY) tx.objectStore(STORES.MOUNTAIN_CATALOG).put(m);
   tx.objectStore(STORES.SESSIONS).put(DEMO_SESSION);
   tx.objectStore(STORES.SYNC_QUEUE).put({
     id: '99999999-aaaa-4999-8999-000000000001',
@@ -702,6 +776,7 @@ export async function clearAllLocalData(): Promise<void> {
   for (const storeName of Object.values(STORES)) {
     tx.objectStore(storeName).clear();
   }
+  for (const m of MOUNTAIN_REGISTRY) tx.objectStore(STORES.MOUNTAIN_CATALOG).put(m);
   tx.objectStore(STORES.SETTINGS).put({ ...DEFAULT_APP_SETTINGS, demo_seeded: false });
   await txDone(tx);
 }

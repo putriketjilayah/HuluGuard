@@ -41,7 +41,10 @@ export function useOfflineStatus(): OfflineAppState {
   }, []);
 
   useEffect(() => {
-    const onOnline = () => setIsOnline(true);
+    const onOnline = () => {
+      setIsOnline(true);
+      void inspectCapabilities();
+    };
     const onOffline = () => setIsOnline(false);
 
     window.addEventListener('online', onOnline);
@@ -53,7 +56,7 @@ export function useOfflineStatus(): OfflineAppState {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, [isOnline, inspectCapabilities]);
+  }, [inspectCapabilities]);
 
   return {
     isOnline,

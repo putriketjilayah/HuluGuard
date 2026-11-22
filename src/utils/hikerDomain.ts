@@ -1,6 +1,5 @@
 import type {
   ExpeditionRecord,
-  QrLoginSession,
   SyncStatus,
 } from '../types/huluguard';
 
@@ -81,20 +80,9 @@ export function maskPhoneNumber(e164Phone: string): string {
   return `${head} •••• ${tail}`;
 }
 
-export function buildQrPairingPayload(session: QrLoginSession): string {
-  // Security rule: never include passwords, OTPs, access tokens, or phone numbers.
-  return JSON.stringify({
-    type: 'HULUGUARD_DEVICE_PAIRING_V1',
-    session_id: session.session_id,
-    nonce: session.nonce,
-    expires_at: session.expires_at,
-  });
-}
-
-export function isQrSessionValid(session: QrLoginSession, nowMs = Date.now()): boolean {
-  if (session.status !== 'PENDING') return false;
-  const expiresMs = new Date(session.expires_at).getTime();
-  return Number.isFinite(expiresMs) && nowMs < expiresMs;
+export function formatSignedPoints(points: number): string {
+  if (points > 0) return `+${points}`;
+  return `${points}`;
 }
 
 export function detectSyncConflict(

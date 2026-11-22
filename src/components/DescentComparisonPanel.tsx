@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Award, CheckCircle2, Minus, Plus, Scale, ShieldAlert } from 'lucide-react';
+import { Award, CheckCircle2, History, Minus, PencilLine, Plus, Scale, ShieldAlert } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
 import type {
   DescentWasteItem,
@@ -14,19 +14,8 @@ import {
   classifyDescentOutcome,
   computePointsForStatus,
 } from '../utils/descentVerificationDomain';
+import { formatSignedPoints } from '../utils/hikerDomain';
 import { PostStampCard } from './PostStampCard';
-
-const ALL_WASTE_CLASSES: WasteClassId[] = [
-  'plastic_bottle',
-  'plastic_packaging',
-  'metal_can',
-  'carton_packaging',
-  'disposable_container',
-  'glass',
-  'glass_waste',
-  'plastic',
-  'other_waste',
-];
 
 interface DescentComparisonPanelProps {
   expedition: ExpeditionRecord;
@@ -44,6 +33,15 @@ interface DescentComparisonPanelProps {
     postName: string;
     qrPayloadDigest: string;
   }) => Promise<boolean>;
+  onReviseDescent?: (params: {
+    expedition: ExpeditionRecord;
+    existingVerification: VerificationRecord;
+    officerCounts: Partial<Record<WasteClassId, number>>;
+    finalDecision: VerificationStatusCode;
+    revisionReason: string;
+    postName: string;
+    qrPayloadDigest: string;
+  }) => Promise<boolean>;
 }
 
 export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
@@ -55,16 +53,19 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
   qrPayloadDigest,
   readOnly = false,
   onFinalizeDescent,
+  onReviseDescent,
 }) => {
-  const { t } = useI18n();
+  const { t, formatDateTime } = useI18n();
   const [officerCounts, setOfficerCounts] = useState<Partial<Record<WasteClassId, number>>>({});
-  const [extraClass, setExtraClass] = useState<WasteClassId>('plastic_bottle');
   const [finalDecision, setFinalDecision] = useState<VerificationStatusCode>('MATCH');
   const [decisionTouched, setDecisionTouched] = useState(false);
   const [note, setNote] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [savedBanner, setSavedBanner] = useState(false);
+  const [revisedBanner, setRevisedBanner] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [isRevisionMode, setIsRevisionMode] = useState(false);
+  const [revisionReason, setRevisionReason] = useState('');
 
   // Reset officer working draft when switching expedition
   useEffect(() => {
@@ -78,6 +79,9 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
     setNote('');
     setError(null);
     setSavedBanner(false);
+    setRevisedBanner(false);
+    setIsRevisionMode(false);
+    setRevisionReason('');
   }, [expedition.id]);
 
   // If hiker newly updates reportedDescent while not yet verified, sync defaults if untouched
@@ -95,6 +99,7 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
 
   const rows = useMemo(() => {
     if (
+      !isRevisionMode &&
       (readOnly || expedition.descent_status === 'VERIFIED_DESCENT') &&
       descentStamp?.comparison_snapshot &&
       descentStamp.comparison_snapshot.length > 0
@@ -107,6 +112,7 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
       officerCounts,
     });
   }, [
+    isRevisionMode,
     readOnly,
     expedition.descent_status,
     descentStamp,
@@ -123,18 +129,23 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
     }
   }, [summary.suggestedStatus, decisionTouched]);
 
-  const activePoints = computePointsForStatus(finalDecision);
+  const activePoints = computePointsForStatus(finalDecision, summary.shortfallCount);
   const isVerified = expedition.descent_status === 'VERIFIED_DESCENT';
   const canInspect = expedition.checkin_status === 'VERIFIED_CHECKIN';
+  const canEditCounts =
+    !readOnly && canInspect && (!isVerified || isRevisionMode);
 
   const handleAdjustCount = (className: WasteClassId, delta: number) => {
     setSavedBanner(false);
+    setRevisedBanner(false);
     setError(null);
     setOfficerCounts((prev) => {
       const current =
         typeof prev[className] === 'number'
           ? prev[className]!
-          : rows.find((r) => r.class_name === className)?.reported_quantity ?? 0;
+          : rows.find((r) => r.class_name === className)?.verified_quantity ??
+            rows.find((r) => r.class_name === className)?.reported_quantity ??
+            0;
       return {
         ...prev,
         [className]: Math.max(0, current + delta),
@@ -142,19 +153,33 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
     });
   };
 
-  const handleAddExtraClass = () => {
-    setSavedBanner(false);
+  const handleStartRevision = () => {
+    if (!descentStamp) return;
+    const seedCounts: Partial<Record<WasteClassId, number>> = {};
+    const snapshot =
+      descentStamp.comparison_snapshot && descentStamp.comparison_snapshot.length > 0
+        ? descentStamp.comparison_snapshot
+        : buildDescentComparisonRows({ expectedWaste, reportedDescent });
+    for (const r of snapshot) {
+      seedCounts[r.class_name] = r.verified_quantity;
+    }
+    setOfficerCounts(seedCounts);
+    setFinalDecision(
+      descentStamp.verification_status ?? expedition.verification_status ?? 'MATCH'
+    );
+    setDecisionTouched(true);
+    setRevisionReason('');
     setError(null);
-    setOfficerCounts((prev) => ({
-      ...prev,
-      [extraClass]: Math.max(1, (prev[extraClass] ?? 0) + 1),
-    }));
+    setSavedBanner(false);
+    setRevisedBanner(false);
+    setIsRevisionMode(true);
   };
 
   const handleSubmit = async () => {
     if (!onFinalizeDescent) return;
     setError(null);
     setSavedBanner(false);
+    setRevisedBanner(false);
 
     const needsNote =
       finalDecision === 'REVIEW' || finalDecision !== summary.suggestedStatus;
@@ -176,6 +201,37 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
       if (ok) {
         setSavedBanner(true);
         setNote('');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSubmitRevision = async () => {
+    if (!onReviseDescent || !descentStamp) return;
+    setError(null);
+    setRevisedBanner(false);
+
+    if (revisionReason.trim().length < 3) {
+      setError(t('descentVerify.reviseErrorReason'));
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const ok = await onReviseDescent({
+        expedition,
+        existingVerification: descentStamp,
+        officerCounts,
+        finalDecision,
+        revisionReason: revisionReason.trim(),
+        postName,
+        qrPayloadDigest,
+      });
+      if (ok) {
+        setIsRevisionMode(false);
+        setRevisionReason('');
+        setRevisedBanner(true);
       }
     } finally {
       setSubmitting(false);
@@ -204,6 +260,8 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
     });
   };
 
+  const revisionHistory = descentStamp?.revision_history ?? [];
+
   return (
     <div
       data-testid="descent-comparison-panel"
@@ -224,12 +282,34 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
           </p>
         </div>
 
-        {isVerified && expedition.verification_status && (
-          <div className="rounded-xl border border-[#263F35]/20 bg-[#EAE9DD]/75 px-3 py-1.5 text-xs font-semibold text-[#263F35]">
-            {t(`statuses.verification.${expedition.verification_status}`)} ·{' '}
-            {t('descentVerify.pointsBadge', { points: expedition.points_earned })}
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {isVerified && expedition.verification_status && (
+            <div
+              className={`rounded-xl border px-3 py-1.5 text-xs font-semibold ${
+                expedition.points_earned < 0
+                  ? 'border-[#8C3B2B]/35 bg-[#F4E6E2] text-[#8C3B2B]'
+                  : 'border-[#263F35]/20 bg-[#EAE9DD]/75 text-[#263F35]'
+              }`}
+            >
+              {t(`statuses.verification.${expedition.verification_status}`)} ·{' '}
+              {t('descentVerify.pointsBadge', {
+                points: formatSignedPoints(expedition.points_earned),
+              })}
+            </div>
+          )}
+
+          {isVerified && !readOnly && onReviseDescent && descentStamp && !isRevisionMode && (
+            <button
+              type="button"
+              data-testid="start-revise-descent-btn"
+              onClick={handleStartRevision}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#263F35]/25 bg-[#F7F5ED] px-3 py-1.5 text-xs font-semibold text-[#263F35] hover:bg-[#EAE9DD]"
+            >
+              <PencilLine className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('descentVerify.reviseStartBtn')}</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {descentStamp && <PostStampCard verification={descentStamp} />}
@@ -244,6 +324,16 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
         </div>
       )}
 
+      {revisedBanner && (
+        <div
+          data-testid="descent-revised-banner"
+          className="rounded-xl border border-[#263F35]/20 bg-[#EAE9DD]/75 px-4 py-3 flex items-center gap-2 text-xs font-semibold text-[#263F35]"
+        >
+          <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{t('descentVerify.revisedSuccessNotice')}</span>
+        </div>
+      )}
+
       {!readOnly && !canInspect && !isVerified && (
         <div className="rounded-xl border border-[#B78D68]/40 bg-[#EAE9DD]/60 px-4 py-3 flex items-start gap-2.5 text-xs text-[#3E5246]">
           <ShieldAlert className="h-4 w-4 text-[#8C623D] shrink-0 mt-0.5" aria-hidden="true" />
@@ -251,7 +341,7 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
         </div>
       )}
 
-      {/* Per-Class Comparison Rows */}
+      {/* Per-Class Comparison Rows (Strict existing classes only — no + Tambah Kelas) */}
       <div className="rounded-xl border border-[#263F35]/12 bg-[#EAE9DD]/35 overflow-hidden">
         {rows.length === 0 ? (
           <p className="p-4 text-xs text-[#607565]">{t('descentVerify.emptyRowsNotice')}</p>
@@ -308,13 +398,13 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
                   <span className="text-[11px] text-[#607565] mr-1">
                     {t('descentVerify.colOfficerCount')}:
                   </span>
-                  {!readOnly && !isVerified && canInspect ? (
+                  {canEditCounts ? (
                     <div className="inline-flex items-center rounded-xl border border-[#263F35]/20 bg-[#F7F5ED]">
                       <button
                         type="button"
-                        aria-label={`${t('cv.decreaseQtyAria', {
+                        aria-label={t('cv.decreaseQtyAria', {
                           name: t(`wasteClasses.${row.class_name}`),
-                        })}`}
+                        })}
                         onClick={() => handleAdjustCount(row.class_name, -1)}
                         className="flex h-10 w-10 items-center justify-center text-[#263F35] hover:bg-[#EAE9DD] rounded-l-xl"
                       >
@@ -328,9 +418,9 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
                       </span>
                       <button
                         type="button"
-                        aria-label={`${t('cv.increaseQtyAria', {
+                        aria-label={t('cv.increaseQtyAria', {
                           name: t(`wasteClasses.${row.class_name}`),
-                        })}`}
+                        })}
                         onClick={() => handleAdjustCount(row.class_name, 1)}
                         className="flex h-10 w-10 items-center justify-center text-[#263F35] hover:bg-[#EAE9DD] rounded-r-xl"
                       >
@@ -349,40 +439,9 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
         )}
       </div>
 
-      {/* Interactive Officer Controls */}
-      {!readOnly && !isVerified && canInspect && (
+      {/* Interactive Officer Controls (Initial Finalize OR Revision Mode) */}
+      {canEditCounts && (
         <div className="rounded-xl border border-[#263F35]/15 bg-[#EAE9DD]/45 p-4 space-y-4">
-          {/* Add extra class found physically */}
-          <div className="flex flex-col sm:flex-row sm:items-end gap-2">
-            <div className="flex-1">
-              <label
-                htmlFor="officer-extra-class-select"
-                className="block text-xs font-medium text-[#263F35]"
-              >
-                {t('descentVerify.addExtraClassLabel')}
-              </label>
-              <select
-                id="officer-extra-class-select"
-                value={extraClass}
-                onChange={(e) => setExtraClass(e.target.value as WasteClassId)}
-                className="mt-1 w-full min-h-[44px] rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3 py-2 text-xs text-[#263F35] focus:border-[#263F35] focus:outline-none"
-              >
-                {ALL_WASTE_CLASSES.map((cls) => (
-                  <option key={cls} value={cls}>
-                    {t(`wasteClasses.${cls}`)}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <button
-              type="button"
-              onClick={handleAddExtraClass}
-              className="min-h-[44px] rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-4 py-2 text-xs font-medium text-[#263F35] hover:bg-[#EAE9DD] shrink-0"
-            >
-              {t('descentVerify.addExtraClassBtn')}
-            </button>
-          </div>
-
           {/* Suggested Status & Points Preview */}
           <div className="rounded-xl border border-[#263F35]/12 bg-[#F7F5ED] p-3.5 space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -393,11 +452,17 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
                   {summary.suggestedStatus})
                 </strong>
               </div>
-              <div className="flex items-center gap-1.5 font-semibold text-[#263F35]">
-                <Award className="h-3.5 w-3.5 text-[#607565]" aria-hidden="true" />
+              <div
+                className={`flex items-center gap-1.5 font-semibold ${
+                  activePoints < 0 ? 'text-[#8C3B2B]' : 'text-[#263F35]'
+                }`}
+              >
+                <Award className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>
                   {t('descentVerify.pointsPreviewLabel')}:{' '}
-                  {t('descentVerify.pointsBadge', { points: activePoints })}
+                  {t('descentVerify.pointsBadge', {
+                    points: formatSignedPoints(activePoints),
+                  })}
                 </span>
               </div>
             </div>
@@ -418,21 +483,28 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
                     <button
                       key={statusCode}
                       type="button"
+                      disabled={submitting}
+                      aria-pressed={active}
                       data-testid={`decision-btn-${statusCode}`}
                       onClick={() => {
                         setDecisionTouched(true);
                         setFinalDecision(statusCode);
                         setError(null);
                       }}
-                      className={`min-h-[44px] rounded-xl px-3 py-2 text-xs font-semibold border transition-colors ${
+                      className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold border transition-all disabled:opacity-60 ${
                         active
                           ? statusCode === 'REVIEW'
-                            ? 'border-[#8C3B2B] bg-[#8C3B2B] text-[#F7F5ED]'
-                            : 'border-[#263F35] bg-[#263F35] text-[#F7F5ED]'
+                            ? 'border-[#8C3B2B] bg-[#8C3B2B] text-[#F7F5ED] ring-2 ring-[#8C3B2B]/30 ring-offset-1'
+                            : 'border-[#263F35] bg-[#1F513B] text-[#F7F5ED] ring-2 ring-[#263F35]/30 ring-offset-1'
                           : 'border-[#263F35]/20 bg-[#F7F5ED] text-[#263F35] hover:bg-[#EAE9DD]'
                       }`}
                     >
-                      {t(`statuses.verification.${statusCode}`)} ({statusCode})
+                      {active && (
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>
+                        {t(`statuses.verification.${statusCode}`)} ({statusCode})
+                      </span>
                     </button>
                   );
                 }
@@ -440,40 +512,132 @@ export const DescentComparisonPanel: React.FC<DescentComparisonPanelProps> = ({
             </div>
           </div>
 
-          {/* Note Input */}
-          <div>
-            <label
-              htmlFor="officer-descent-note"
-              className="block text-xs font-medium text-[#263F35]"
-            >
-              {t('descentVerify.officerNoteLabel')}
-            </label>
-            <textarea
-              id="officer-descent-note"
-              rows={2}
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              placeholder={t('descentVerify.officerNotePlaceholder')}
-              className="mt-1.5 w-full rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3.5 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none"
-            />
+          {!isRevisionMode ? (
+            <>
+              <div>
+                <label
+                  htmlFor="officer-descent-note"
+                  className="block text-xs font-medium text-[#263F35]"
+                >
+                  {t('descentVerify.officerNoteLabel')}
+                </label>
+                <textarea
+                  id="officer-descent-note"
+                  rows={2}
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  placeholder={t('descentVerify.officerNotePlaceholder')}
+                  className="mt-1.5 w-full rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3.5 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none"
+                />
+              </div>
+
+              {error && (
+                <p role="alert" className="text-xs font-medium text-[#8C3B2B]">
+                  {error}
+                </p>
+              )}
+
+              <button
+                type="button"
+                disabled={submitting}
+                data-testid="finalize-descent-btn"
+                onClick={() => void handleSubmit()}
+                className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[#263F35] px-4 py-2.5 text-sm font-medium text-[#F7F5ED] transition-colors hover:bg-[#1E332B] disabled:opacity-50"
+              >
+                <Award className="h-4 w-4" aria-hidden="true" />
+                <span>{t('descentVerify.finalizeBtn')}</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <div>
+                <label
+                  htmlFor="officer-revision-reason"
+                  className="block text-xs font-medium text-[#263F35]"
+                >
+                  {t('descentVerify.reviseReasonLabel')}
+                </label>
+                <textarea
+                  id="officer-revision-reason"
+                  rows={2}
+                  value={revisionReason}
+                  onChange={(e) => setRevisionReason(e.target.value)}
+                  placeholder={t('descentVerify.reviseReasonPlaceholder')}
+                  className="mt-1.5 w-full rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3.5 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none"
+                />
+              </div>
+
+              {error && (
+                <p role="alert" className="text-xs font-medium text-[#8C3B2B]">
+                  {error}
+                </p>
+              )}
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  data-testid="submit-revise-descent-btn"
+                  onClick={() => void handleSubmitRevision()}
+                  className="inline-flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#263F35] px-4 py-2.5 text-sm font-medium text-[#F7F5ED] transition-colors hover:bg-[#1E332B] disabled:opacity-50"
+                >
+                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                  <span>{t('descentVerify.reviseSubmitBtn')}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    setIsRevisionMode(false);
+                    setError(null);
+                  }}
+                  className="inline-flex min-h-[46px] items-center justify-center rounded-xl border border-[#263F35]/25 bg-[#F7F5ED] px-4 py-2.5 text-sm font-medium text-[#263F35] hover:bg-[#EAE9DD]"
+                >
+                  {t('descentVerify.reviseCancelBtn')}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Immutable Verification Revision Audit Trail */}
+      {revisionHistory.length > 0 && (
+        <div
+          data-testid="descent-revision-history"
+          className="rounded-xl border border-[#263F35]/15 bg-[#EAE9DD]/40 p-4 space-y-2.5"
+        >
+          <div className="flex items-center gap-2 text-xs font-semibold text-[#263F35]">
+            <History className="h-4 w-4 text-[#8C623D]" aria-hidden="true" />
+            <span>{t('descentVerify.revisionHistoryTitle')}</span>
           </div>
 
-          {error && (
-            <p role="alert" className="text-xs font-medium text-[#8C3B2B]">
-              {error}
-            </p>
-          )}
-
-          <button
-            type="button"
-            disabled={submitting}
-            data-testid="finalize-descent-btn"
-            onClick={() => void handleSubmit()}
-            className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[#263F35] px-4 py-2.5 text-sm font-medium text-[#F7F5ED] transition-colors hover:bg-[#1E332B] disabled:opacity-50"
-          >
-            <Award className="h-4 w-4" aria-hidden="true" />
-            <span>{t('descentVerify.finalizeBtn')}</span>
-          </button>
+          <ul className="space-y-2">
+            {revisionHistory.map((entry) => (
+              <li
+                key={entry.id}
+                className="rounded-xl border border-[#263F35]/10 bg-[#F7F5ED] px-3.5 py-2.5 text-xs space-y-1"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[#263F35]">
+                    {t('descentVerify.revisionEntryHeader', {
+                      num: entry.revision_number,
+                      officerName: entry.officer_name,
+                      officerId: entry.officer_id,
+                    })}
+                  </span>
+                  <span className="text-[11px] text-[#607565]">
+                    {formatDateTime(entry.revised_at)}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] text-[#3E5246]">
+                  {entry.before_status} ({formatSignedPoints(entry.before_points)}) →{' '}
+                  {entry.after_status} ({formatSignedPoints(entry.after_points)})
+                </div>
+                <p className="text-[#3E5246]">{entry.reason}</p>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
     </div>

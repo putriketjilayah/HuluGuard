@@ -1,21 +1,22 @@
 import React, { useMemo, useState } from 'react';
-import { MapPin, Mountain, Search, Stamp, Trash2 } from 'lucide-react';
-import { MOUNTAIN_REGISTRY, getMountainName, getTrailName } from '../constants/mountains';
+import { History, Mountain, Search, Stamp, Trash2 } from 'lucide-react';
+import { getMountainName, getTrailName } from '../constants/mountains';
 import { useI18n } from '../i18n/I18nContext';
 import type {
   ExpeditionRecord,
   HikerProfile,
-  HotspotReport,
+  MountainRegistry,
   UserRole,
   VerificationRecord,
 } from '../types/huluguard';
+import { formatSignedPoints } from '../utils/hikerDomain';
 
 interface HistoryPageProps {
   role: UserRole;
   activeHiker: HikerProfile;
   expeditions: ExpeditionRecord[];
   verifications: VerificationRecord[];
-  hotspots?: HotspotReport[];
+  mountainCatalog: MountainRegistry[];
   onDeleteExpedition: (expeditionId: string) => Promise<void>;
 }
 
@@ -24,10 +25,10 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
   activeHiker,
   expeditions,
   verifications,
-  hotspots = [],
+  mountainCatalog,
   onDeleteExpedition,
 }) => {
-  const { t, formatDate, formatDateTime, formatNumber } = useI18n();
+  const { t, formatDate, formatDateTime } = useI18n();
   const [searchQuery, setSearchQuery] = useState('');
   const [mountainFilter, setMountainFilter] = useState('ALL');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -46,8 +47,8 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
         return false;
       }
       if (!q) return true;
-      const mName = getMountainName(exp.mountain_id).toLowerCase();
-      const tName = getTrailName(exp.mountain_id, exp.trail_id).toLowerCase();
+      const mName = getMountainName(exp.mountain_id, mountainCatalog).toLowerCase();
+      const tName = getTrailName(exp.mountain_id, exp.trail_id, mountainCatalog).toLowerCase();
       return (
         mName.includes(q) ||
         tName.includes(q) ||
@@ -56,29 +57,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
         exp.id.toLowerCase().includes(q)
       );
     });
-  }, [scopedExpeditions, mountainFilter, searchQuery]);
-
-  const filteredHotspots = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const scoped =
-      role === 'pendaki'
-        ? hotspots.filter((h) => h.reporter_hiker_uuid === activeHiker.id)
-        : hotspots;
-    return scoped.filter((spot) => {
-      if (mountainFilter !== 'ALL' && spot.mountain_id !== mountainFilter) {
-        return false;
-      }
-      if (!q) return true;
-      const mName = getMountainName(spot.mountain_id).toLowerCase();
-      return (
-        mName.includes(q) ||
-        spot.area_label.toLowerCase().includes(q) ||
-        spot.watershed_name.toLowerCase().includes(q) ||
-        spot.reporter_hiker_id.toLowerCase().includes(q) ||
-        spot.reporter_name.toLowerCase().includes(q)
-      );
-    });
-  }, [hotspots, role, activeHiker.id, mountainFilter, searchQuery]);
+  }, [scopedExpeditions, mountainFilter, searchQuery, mountainCatalog]);
 
   return (
     <div className="space-y-6">
@@ -116,7 +95,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
             className="w-full min-h-[44px] rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3.5 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none"
           >
             <option value="ALL">{t('history.filterAllMountains')}</option>
-            {MOUNTAIN_REGISTRY.map((m) => (
+            {mountainCatalog.map((m) => (
               <option key={m.id} value={m.id}>
                 {m.mountain_name}
               </option>
@@ -135,79 +114,95 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
         </section>
       ) : (
         <ul className="space-y-3" data-testid="expedition-history-list">
-          {filtered.map((exp) => (
-            <li
-              key={exp.id}
-              className="rounded-2xl border border-[#263F35]/12 bg-[#F7F5ED] p-5 space-y-4"
-            >
-              <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <Mountain className="h-4 w-4 text-[#607565]" aria-hidden="true" />
-                    <h2 className="text-base font-semibold text-[#263F35]">
-                      {getMountainName(exp.mountain_id)}
-                    </h2>
+          {filtered.map((exp) => {
+            const checkinStamp = verifications.find(
+              (v) => v.expedition_id === exp.id && v.verification_stage === 'CHECKIN'
+            );
+            const descentStamp = verifications.find(
+              (v) => v.expedition_id === exp.id && v.verification_stage === 'DESCENT'
+            );
+            const revisionCount = descentStamp?.revision_history?.length ?? 0;
+            const latestRevision =
+              revisionCount > 0
+                ? descentStamp?.revision_history?.[revisionCount - 1] ?? null
+                : null;
+
+            return (
+              <li
+                key={exp.id}
+                className="rounded-2xl border border-[#263F35]/12 bg-[#F7F5ED] p-5 space-y-4"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Mountain className="h-4 w-4 text-[#607565]" aria-hidden="true" />
+                      <h2 className="text-base font-semibold text-[#263F35]">
+                        {getMountainName(exp.mountain_id, mountainCatalog)}
+                      </h2>
+                      {revisionCount > 0 && (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-[#8C623D]/35 bg-[#EAE9DD] px-2 py-0.5 text-[11px] font-semibold text-[#8C623D]">
+                          <History className="h-3 w-3" aria-hidden="true" />
+                          <span>{t('history.revisedBadge', { count: revisionCount })}</span>
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-sm text-[#3E5246]">
+                      {getTrailName(exp.mountain_id, exp.trail_id, mountainCatalog)} ·{' '}
+                      {formatDate(exp.expedition_date)}
+                    </p>
                   </div>
-                  <p className="text-sm text-[#3E5246]">
-                    {getTrailName(exp.mountain_id, exp.trail_id)} ·{' '}
-                    {formatDate(exp.expedition_date)}
-                  </p>
+
+                  <div className="text-left sm:text-right font-mono text-xs text-[#607565] space-y-0.5">
+                    <div className="font-semibold text-[#263F35]">
+                      {exp.hiker_name} · {exp.hiker_id}
+                    </div>
+                    <div>
+                      {t('history.expeditionUuidLabel')}: {exp.id.slice(0, 13)}…
+                    </div>
+                  </div>
                 </div>
 
-                <div className="text-left sm:text-right font-mono text-xs text-[#607565] space-y-0.5">
-                  <div className="font-semibold text-[#263F35]">
-                    {exp.hiker_name} · {exp.hiker_id}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 border-t border-[#263F35]/10 pt-3 text-xs">
+                  <div>
+                    <div className="text-[#607565]">{t('history.checkinStatusLabel')}</div>
+                    <div className="mt-0.5 font-semibold text-[#263F35]">
+                      {t(`statuses.checkin.${exp.checkin_status}`)}
+                    </div>
                   </div>
                   <div>
-                    {t('history.expeditionUuidLabel')}: {exp.id.slice(0, 13)}…
+                    <div className="text-[#607565]">{t('history.descentStatusLabel')}</div>
+                    <div className="mt-0.5 font-semibold text-[#263F35]">
+                      {exp.verification_status
+                        ? `${t(`statuses.verification.${exp.verification_status}`)} (${exp.verification_status})`
+                        : t(`statuses.descent.${exp.descent_status}`)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#607565]">{t('history.pointsLabel')}</div>
+                    <div
+                      className={`mt-0.5 font-mono font-semibold tabular-nums ${
+                        exp.points_earned < 0 ? 'text-[#8C3B2B]' : 'text-[#263F35]'
+                      }`}
+                    >
+                      {formatSignedPoints(exp.points_earned)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#607565]">{t('history.syncLabel')}</div>
+                    <div
+                      className={`mt-0.5 font-semibold ${
+                        exp.sync_status === 'CONFLICT_REVIEW' ||
+                        exp.sync_status === 'SYNC_FAILED'
+                          ? 'text-[#8C3B2B]'
+                          : 'text-[#263F35]'
+                      }`}
+                    >
+                      {t(`statuses.sync.${exp.sync_status}`)}
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 border-t border-[#263F35]/10 pt-3 text-xs">
-                <div>
-                  <div className="text-[#607565]">{t('history.checkinStatusLabel')}</div>
-                  <div className="mt-0.5 font-semibold text-[#263F35]">
-                    {t(`statuses.checkin.${exp.checkin_status}`)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[#607565]">{t('history.descentStatusLabel')}</div>
-                  <div className="mt-0.5 font-semibold text-[#263F35]">
-                    {exp.verification_status
-                      ? `${t(`statuses.verification.${exp.verification_status}`)} (${exp.verification_status})`
-                      : t(`statuses.descent.${exp.descent_status}`)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[#607565]">{t('history.pointsLabel')}</div>
-                  <div className="mt-0.5 font-semibold tabular-nums text-[#263F35]">
-                    {formatNumber(exp.points_earned)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[#607565]">{t('history.syncLabel')}</div>
-                  <div
-                    className={`mt-0.5 font-semibold ${
-                      exp.sync_status === 'CONFLICT_REVIEW'
-                        ? 'text-[#8C3B2B]'
-                        : 'text-[#263F35]'
-                    }`}
-                  >
-                    {t(`statuses.sync.${exp.sync_status}`)}
-                  </div>
-                </div>
-              </div>
-
-              {(() => {
-                const checkinStamp = verifications.find(
-                  (v) => v.expedition_id === exp.id && v.verification_stage === 'CHECKIN'
-                );
-                const descentStamp = verifications.find(
-                  (v) => v.expedition_id === exp.id && v.verification_stage === 'DESCENT'
-                );
-                if (!checkinStamp && !descentStamp) return null;
-                return (
+                {(checkinStamp || descentStamp) && (
                   <div className="space-y-2">
                     {checkinStamp && (
                       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#263F35]/12 bg-[#EAE9DD]/40 px-3.5 py-2 text-xs text-[#3E5246]">
@@ -226,146 +221,100 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                       </div>
                     )}
                     {descentStamp && exp.verification_status && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#263F35]/20 bg-[#EAE9DD]/65 px-3.5 py-2 text-xs text-[#263F35]">
-                        <div className="flex items-center gap-1.5 font-semibold">
-                          <Stamp className="h-3.5 w-3.5 text-[#263F35]" aria-hidden="true" />
-                          <span>
-                            {t('descentVerify.stampDescentApprovedTitle', {
-                              status: t(`statuses.verification.${exp.verification_status}`),
-                            })}{' '}
-                            · {descentStamp.post_name} · {descentStamp.officer_id}
+                      <div className="rounded-xl border border-[#263F35]/20 bg-[#EAE9DD]/65 px-3.5 py-2.5 text-xs text-[#263F35] space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 font-semibold">
+                            <Stamp className="h-3.5 w-3.5 text-[#263F35]" aria-hidden="true" />
+                            <span>
+                              {t('descentVerify.stampDescentApprovedTitle', {
+                                status: t(`statuses.verification.${exp.verification_status}`),
+                              })}{' '}
+                              · {descentStamp.post_name} · {descentStamp.officer_id}
+                            </span>
+                          </div>
+                          <span
+                            className={`font-mono font-bold ${
+                              exp.points_earned < 0 ? 'text-[#8C3B2B]' : 'text-[#263F35]'
+                            }`}
+                          >
+                            {t('descentVerify.pointsBadge', {
+                              points: formatSignedPoints(exp.points_earned),
+                            })}
                           </span>
                         </div>
-                        <span className="font-mono font-bold">
-                          {t('descentVerify.pointsBadge', { points: exp.points_earned })}
-                        </span>
+
+                        {latestRevision && (
+                          <div className="border-t border-[#263F35]/10 pt-1.5 text-[11px] text-[#3E5246]">
+                            <span className="font-semibold text-[#8C623D]">
+                              {t('descentVerify.revisionEntryHeader', {
+                                num: latestRevision.revision_number,
+                                officerName: latestRevision.officer_name,
+                                officerId: latestRevision.officer_id,
+                              })}
+                              :{' '}
+                            </span>
+                            <span>
+                              {latestRevision.before_status} (
+                              {formatSignedPoints(latestRevision.before_points)}) →{' '}
+                              {latestRevision.after_status} (
+                              {formatSignedPoints(latestRevision.after_points)}) —{' '}
+                              {latestRevision.reason}
+                            </span>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
-                );
-              })()}
-
-              {exp.personal_notes && (
-                <p className="text-xs text-[#3E5246] bg-[#EAE9DD]/45 rounded-xl px-3.5 py-2">
-                  <span className="font-medium text-[#263F35]">{t('common.notes')}: </span>
-                  {exp.personal_notes}
-                </p>
-              )}
-
-              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-                {confirmDeleteId === exp.id ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs text-[#8C3B2B]">
-                      {t('history.confirmDeletePrompt')}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteId(null)}
-                      className="min-h-[38px] rounded-lg border border-[#263F35]/20 px-3 py-1.5 text-xs font-medium text-[#263F35]"
-                    >
-                      {t('history.cancelBtn')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void onDeleteExpedition(exp.id);
-                        setConfirmDeleteId(null);
-                      }}
-                      className="min-h-[38px] rounded-lg bg-[#8C3B2B] px-3 py-1.5 text-xs font-medium text-[#F7F5ED]"
-                    >
-                      {t('history.confirmBtn')}
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    aria-label={`${t('history.deleteBtn')} ${getMountainName(exp.mountain_id)}`}
-                    onClick={() => setConfirmDeleteId(exp.id)}
-                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[#607565] hover:bg-[#EAE9DD] hover:text-[#8C3B2B]"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{t('history.deleteBtn')}</span>
-                  </button>
                 )}
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
 
-      {/* Stage 6: Cross-Mountain Watershed Hotspot Reports */}
-      <section className="space-y-3 pt-2">
-        <div className="flex items-center gap-2 text-lg font-semibold text-[#263F35]">
-          <MapPin className="h-5 w-5 text-[#607565]" aria-hidden="true" />
-          <h2>{t('history.hotspotsTitle')}</h2>
-        </div>
-
-        {filteredHotspots.length === 0 ? (
-          <p className="rounded-2xl border border-[#263F35]/12 bg-[#EAE9DD]/40 p-5 text-sm text-[#3E5246]">
-            {t('history.hotspotsEmpty')}
-          </p>
-        ) : (
-          <ul className="space-y-3" data-testid="hotspot-history-list">
-            {filteredHotspots.map((spot) => (
-              <li
-                key={spot.id}
-                className="rounded-2xl border border-[#263F35]/12 bg-[#F7F5ED] p-5 space-y-2.5"
-              >
-                <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
-                  <div>
-                    <h3 className="text-base font-semibold text-[#263F35]">
-                      {spot.area_label}
-                    </h3>
-                    <p className="text-xs text-[#3E5246]">
-                      {getMountainName(spot.mountain_id)} · {spot.watershed_name} ·{' '}
-                      {formatDateTime(spot.captured_at)}
-                    </p>
-                  </div>
-                  <div className="font-mono text-xs text-[#607565] sm:text-right">
-                    <div className="font-semibold text-[#263F35]">
-                      {spot.reporter_name} · {spot.reporter_hiker_id}
-                    </div>
-                    <div>{t(`statuses.sync.${spot.sync_status}`)}</div>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 border-t border-[#263F35]/10 pt-2.5 text-xs">
-                  <div>
-                    <div className="text-[#607565]">{t('hotspot.severityLabel')}</div>
-                    <div className="mt-0.5 font-semibold text-[#263F35]">
-                      {t(`hotspot.severity.${spot.tingkat_keparahan}`)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[#607565]">{t('hotspot.filterStatusAll')}</div>
-                    <div className="mt-0.5 font-semibold text-[#263F35]">
-                      {t(`hotspot.status.${spot.status}`)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[#607565]">{t('history.hotspotVolumeLabel')}</div>
-                    <div className="mt-0.5 font-semibold tabular-nums text-[#263F35]">
-                      {formatNumber(spot.estimasi_volume_liter)} L
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[#607565]">{t('history.hotspotPointsLabel')}</div>
-                    <div className="mt-0.5 font-semibold tabular-nums text-[#263F35]">
-                      +{formatNumber(spot.points_awarded)}
-                    </div>
-                  </div>
-                </div>
-
-                {spot.ai_analysis?.perlu_verifikasi_online && (
-                  <p className="text-[11px] font-medium text-[#8C623D]">
-                    {t('hotspot.pendingOnlineVerifyTag')}
+                {exp.personal_notes && (
+                  <p className="text-xs text-[#3E5246] bg-[#EAE9DD]/45 rounded-xl px-3.5 py-2">
+                    <span className="font-medium text-[#263F35]">{t('common.notes')}: </span>
+                    {exp.personal_notes}
                   </p>
                 )}
+
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                  {confirmDeleteId === exp.id ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs text-[#8C3B2B]">
+                        {t('history.confirmDeletePrompt')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="min-h-[38px] rounded-lg border border-[#263F35]/20 px-3 py-1.5 text-xs font-medium text-[#263F35]"
+                      >
+                        {t('history.cancelBtn')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void onDeleteExpedition(exp.id);
+                          setConfirmDeleteId(null);
+                        }}
+                        className="min-h-[38px] rounded-lg bg-[#8C3B2B] px-3 py-1.5 text-xs font-medium text-[#F7F5ED]"
+                      >
+                        {t('history.confirmBtn')}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-label={`${t('history.deleteBtn')} ${getMountainName(exp.mountain_id, mountainCatalog)}`}
+                      onClick={() => setConfirmDeleteId(exp.id)}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[#607565] hover:bg-[#EAE9DD] hover:text-[#8C3B2B]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t('history.deleteBtn')}</span>
+                    </button>
+                  )}
+                </div>
               </li>
-            ))}
-          </ul>
-        )}
-      </section>
+            );
+          })}
+        </ul>
+      )}
     </div>
   );
 };

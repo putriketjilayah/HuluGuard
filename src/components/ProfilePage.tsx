@@ -14,18 +14,18 @@ import type {
   AppPage,
   HikerPhone,
   HikerProfile,
-  HotspotReport,
+  MountainRegistry,
   PointLedgerEntry,
   TrustedDevice,
 } from '../types/huluguard';
-import { maskPhoneNumber, normalizePhoneE164 } from '../utils/hikerDomain';
+import { formatSignedPoints, maskPhoneNumber, normalizePhoneE164 } from '../utils/hikerDomain';
 
 interface ProfilePageProps {
   activeHiker: HikerProfile;
   phones: HikerPhone[];
   devices: TrustedDevice[];
   pointLedger: PointLedgerEntry[];
-  hotspots?: HotspotReport[];
+  mountainCatalog: MountainRegistry[];
   onUpdateFullName: (fullName: string) => Promise<void>;
   onUpdatePhone: (e164Phone: string) => Promise<void>;
   onRevokeDevice: (deviceId: string) => Promise<void>;
@@ -37,13 +37,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   phones,
   devices,
   pointLedger,
-  hotspots = [],
+  mountainCatalog,
   onUpdateFullName,
   onUpdatePhone,
   onRevokeDevice,
   onNavigate,
 }) => {
-  const { t, formatDateTime, formatNumber } = useI18n();
+  const { t, formatDateTime } = useI18n();
   const [nameInput, setNameInput] = useState(activeHiker.full_name);
   const [nameError, setNameError] = useState<string | null>(null);
   const [nameNotice, setNameNotice] = useState<string | null>(null);
@@ -60,11 +60,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const primaryPhone = hikerPhones.find((p) => p.is_primary) ?? hikerPhones[0] ?? null;
   const hikerDevices = devices.filter((d) => d.hiker_id === activeHiker.id);
   const hikerPoints = pointLedger.filter((entry) => entry.hiker_uuid === activeHiker.id);
-  const expeditionPoints = hikerPoints.reduce((sum, entry) => sum + entry.points_delta, 0);
-  const hotspotPoints = hotspots
-    .filter((spot) => spot.reporter_hiker_uuid === activeHiker.id)
-    .reduce((sum, spot) => sum + spot.points_awarded, 0);
-  const totalPoints = expeditionPoints + hotspotPoints;
+  const totalPoints = hikerPoints.reduce((sum, entry) => sum + entry.points_delta, 0);
 
   const handleSaveName = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -107,7 +103,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
         </p>
       </div>
 
-      {/* Prominent Settings & Language Shortcut */}
+      {/* Prominent Account Settings & Security Shortcut */}
       <section className="rounded-2xl border border-[#263F35]/15 bg-[#EAE9DD]/65 p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-base font-semibold text-[#263F35]">
@@ -131,9 +127,19 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       <div className="grid gap-6 lg:grid-cols-12">
         {/* Universal Identity & Editable Name */}
         <section className="lg:col-span-6 rounded-2xl border border-[#263F35]/12 bg-[#F7F5ED] p-6 space-y-5">
-          <div className="flex items-center gap-2 text-base font-semibold text-[#263F35]">
-            <UserCircle2 className="h-5 w-5 text-[#607565]" aria-hidden="true" />
-            <h2>{t('profile.identityCardTitle')}</h2>
+          <div className="flex items-center gap-3">
+            {activeHiker.avatar_data_url ? (
+              <img
+                src={activeHiker.avatar_data_url}
+                alt={activeHiker.full_name}
+                className="h-12 w-12 rounded-full object-cover border border-[#263F35]/20"
+              />
+            ) : (
+              <UserCircle2 className="h-10 w-10 text-[#607565]" aria-hidden="true" />
+            )}
+            <h2 className="text-base font-semibold text-[#263F35]">
+              {t('profile.identityCardTitle')}
+            </h2>
           </div>
 
           <div className="rounded-xl border border-[#263F35]/10 bg-[#EAE9DD]/45 p-4 space-y-2.5 text-xs">
@@ -328,19 +334,17 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             <p className="text-xs text-[#3E5246]">
               {t('profile.pointsHistorySubtitle')}
             </p>
-            <p className="text-[11px] font-mono text-[#607565]">
-              {t('profile.pointsExpeditionBreakdown', {
-                expPts: formatNumber(expeditionPoints),
-                spotPts: formatNumber(hotspotPoints),
-              })}
-            </p>
           </div>
           <div className="w-full sm:w-auto flex sm:block items-center justify-between rounded-xl border border-[#263F35]/15 bg-[#EAE9DD]/70 px-4 py-2.5 text-left sm:text-right">
             <div className="text-[11px] uppercase tracking-wider text-[#607565]">
               {t('profile.pointsTotalLabel')}
             </div>
-            <div className="text-xl font-bold font-mono tabular-nums text-[#263F35]">
-              {formatNumber(totalPoints)}
+            <div
+              className={`text-xl font-bold font-mono tabular-nums ${
+                totalPoints < 0 ? 'text-[#8C3B2B]' : 'text-[#263F35]'
+              }`}
+            >
+              {formatSignedPoints(totalPoints)}
             </div>
           </div>
         </div>
@@ -356,7 +360,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               >
                 <div className="space-y-0.5">
                   <div className="font-semibold text-[#263F35]">
-                    {getMountainName(entry.mountain_id)} ·{' '}
+                    {getMountainName(entry.mountain_id, mountainCatalog)} ·{' '}
                     {t(`statuses.verification.${entry.verification_status}`)}
                   </div>
                   <div className="text-xs text-[#607565]">
@@ -364,8 +368,14 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     {formatDateTime(entry.created_at)}
                   </div>
                 </div>
-                <span className="font-mono text-sm font-bold tabular-nums text-[#263F35]">
-                  {t('descentVerify.pointsBadge', { points: entry.points_delta })}
+                <span
+                  className={`font-mono text-sm font-bold tabular-nums ${
+                    entry.points_delta < 0 ? 'text-[#8C3B2B]' : 'text-[#263F35]'
+                  }`}
+                >
+                  {t('descentVerify.pointsBadge', {
+                    points: formatSignedPoints(entry.points_delta),
+                  })}
                 </span>
               </li>
             ))}

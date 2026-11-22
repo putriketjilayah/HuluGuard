@@ -1,8 +1,22 @@
-import React from 'react';
-import { ArrowRight, Globe, KeyRound, Mountain, ShieldCheck, Sparkles } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowRight,
+  Globe,
+  KeyRound,
+  Lock,
+  Mountain,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react';
 import type { OfflineAppState } from '../hooks/useOfflineStatus';
 import { useI18n } from '../i18n/I18nContext';
-import type { LanguageCode, UserRole } from '../types/huluguard';
+import {
+  bootstrapOfficerPasscode,
+  fetchOfficerAuthStatus,
+  loginOfficerWithPasscode,
+  type OfficerAuthStatusResponse,
+} from '../services/authService';
+import type { LanguageCode, OfficerSession, UserRole } from '../types/huluguard';
 import { MountainAccent } from './MountainAccent';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -13,7 +27,11 @@ interface RoleSelectorProps {
   activeHikerName: string | null;
   activeHikerId: string | null;
   onChangeLanguage: (lang: LanguageCode) => void;
-  onQuickStartDemo: (role: UserRole) => void;
+  onEnterHikerWorkspace: () => void;
+  onEnterOfficerWorkspace: (params: {
+    token: string;
+    session: OfficerSession;
+  }) => Promise<void>;
   onOpenAuthScreen: () => void;
 }
 
@@ -24,10 +42,78 @@ export const RoleSelector: React.FC<RoleSelectorProps> = ({
   activeHikerName,
   activeHikerId,
   onChangeLanguage,
-  onQuickStartDemo,
+  onEnterHikerWorkspace,
+  onEnterOfficerWorkspace,
   onOpenAuthScreen,
 }) => {
   const { language, t } = useI18n();
+
+  const [officerPanelOpen, setOfficerPanelOpen] = useState(false);
+  const [officerStatus, setOfficerStatus] = useState<OfficerAuthStatusResponse | null>(null);
+  const [loadingStatus, setLoadingStatus] = useState(false);
+  const [selectedOfficerId, setSelectedOfficerId] = useState('PTG-04');
+  const [passcode, setPasscode] = useState('');
+  const [officerError, setOfficerError] = useState<string | null>(null);
+  const [submittingOfficer, setSubmittingOfficer] = useState(false);
+
+  useEffect(() => {
+    if (!officerPanelOpen) return;
+    let cancelled = false;
+    setLoadingStatus(true);
+    setOfficerError(null);
+    void fetchOfficerAuthStatus().then((status) => {
+      if (cancelled) return;
+      setLoadingStatus(false);
+      if (!status) {
+        setOfficerError(t('onboarding.officerOfflineError'));
+        return;
+      }
+      setOfficerStatus(status);
+      if (status.presets[0] && !status.presets.some((p) => p.officer_id === selectedOfficerId)) {
+        setSelectedOfficerId(status.presets[0].officer_id);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [officerPanelOpen]);
+
+  const handleSubmitOfficerAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setOfficerError(null);
+    if (!offlineState.isOnline) {
+      setOfficerError(t('onboarding.officerOfflineError'));
+      return;
+    }
+    if (passcode.trim().length < 6) {
+      setOfficerError(t('onboarding.officerPasscodePlaceholder'));
+      return;
+    }
+
+    setSubmittingOfficer(true);
+    try {
+      const res = officerStatus?.needsBootstrap
+        ? await bootstrapOfficerPasscode({
+            officerId: selectedOfficerId,
+            passcode,
+          })
+        : await loginOfficerWithPasscode({
+            officerId: selectedOfficerId,
+            passcode,
+          });
+
+      if (!res.ok || !res.token || !res.session) {
+        setOfficerError(res.errorMessage ?? 'Login petugas gagal.');
+        return;
+      }
+
+      setPasscode('');
+      setOfficerPanelOpen(false);
+      await onEnterOfficerWorkspace({ token: res.token, session: res.session });
+    } finally {
+      setSubmittingOfficer(false);
+    }
+  };
 
   return (
     <div className="min-h-dvh bg-[#F7F5ED] text-[#263F35] flex flex-col justify-between">
@@ -41,8 +127,11 @@ export const RoleSelector: React.FC<RoleSelectorProps> = ({
           </span>
         </div>
 
-        {/* Language Toggle right on Onboarding */}
-        <div className="flex items-center gap-2" role="group" aria-label={t('onboarding.selectLanguageLabel')}>
+        <div
+          className="flex items-center gap-2"
+          role="group"
+          aria-label={t('onboarding.selectLanguageLabel')}
+        >
           <Globe className="h-4 w-4 text-[#607565]" aria-hidden="true" />
           <button
             type="button"
@@ -113,7 +202,7 @@ export const RoleSelector: React.FC<RoleSelectorProps> = ({
             </div>
           </div>
 
-          {/* Role Selection + Quick Demo Start */}
+          {/* Role Selection + Protected Officer Login */}
           <div className="lg:col-span-6 space-y-4">
             <div className="flex items-center justify-between">
               <p className="text-sm font-medium text-[#3E5246]">
@@ -126,9 +215,11 @@ export const RoleSelector: React.FC<RoleSelectorProps> = ({
               )}
             </div>
 
+            {/* Hiker Role Card */}
             <button
               type="button"
-              onClick={() => onQuickStartDemo('pendaki')}
+              data-testid="enter-hiker-btn"
+              onClick={onEnterHikerWorkspace}
               className="group w-full min-h-[112px] rounded-2xl border border-[#263F35]/15 bg-[#EAE9DD]/60 p-6 text-left transition-colors hover:border-[#263F35] hover:bg-[#EAE9DD] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#263F35]"
             >
               <div className="flex items-start justify-between gap-4">
@@ -157,29 +248,138 @@ export const RoleSelector: React.FC<RoleSelectorProps> = ({
               </div>
             </button>
 
-            <button
-              type="button"
-              onClick={() => onQuickStartDemo('petugas')}
-              className="group w-full min-h-[112px] rounded-2xl border border-[#263F35]/15 bg-[#F7F5ED] p-6 text-left transition-colors hover:border-[#263F35] hover:bg-[#EAE9DD]/55 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#263F35]"
-            >
-              <div className="flex items-start justify-between gap-4">
-                <div className="space-y-2">
-                  <div className="flex items-center gap-2.5">
-                    <ShieldCheck className="h-5 w-5 text-[#263F35]" aria-hidden="true" />
-                    <span className="text-lg font-semibold text-[#263F35]">
-                      {t('onboarding.roleOfficerTitle')}
-                    </span>
+            {/* Officer Role Card (Opens Mandatory Server Auth Form — never unauthenticated bypass) */}
+            {!officerPanelOpen ? (
+              <button
+                type="button"
+                data-testid="open-officer-login-btn"
+                onClick={() => setOfficerPanelOpen(true)}
+                className="group w-full min-h-[112px] rounded-2xl border border-[#263F35]/15 bg-[#F7F5ED] p-6 text-left transition-colors hover:border-[#263F35] hover:bg-[#EAE9DD]/55 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#263F35]"
+              >
+                <div className="flex items-start justify-between gap-4">
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-2.5">
+                      <Lock className="h-5 w-5 text-[#8C623D]" aria-hidden="true" />
+                      <span className="text-lg font-semibold text-[#263F35]">
+                        {t('onboarding.roleOfficerTitle')}
+                      </span>
+                    </div>
+                    <p className="text-sm leading-relaxed text-[#3E5246]">
+                      {t('onboarding.roleOfficerDesc')}
+                    </p>
                   </div>
-                  <p className="text-sm leading-relaxed text-[#3E5246]">
-                    {t('onboarding.roleOfficerDesc')}
-                  </p>
+                  <ArrowRight
+                    className="h-5 w-5 shrink-0 text-[#607565] transition-transform group-hover:translate-x-0.5 group-hover:text-[#263F35]"
+                    aria-hidden="true"
+                  />
                 </div>
-                <ArrowRight
-                  className="h-5 w-5 shrink-0 text-[#607565] transition-transform group-hover:translate-x-0.5 group-hover:text-[#263F35]"
-                  aria-hidden="true"
-                />
-              </div>
-            </button>
+              </button>
+            ) : (
+              <form
+                onSubmit={(e) => void handleSubmitOfficerAuth(e)}
+                data-testid="officer-login-form"
+                className="rounded-2xl border border-[#263F35]/25 bg-[#F7F5ED] p-6 space-y-4"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 text-base font-semibold text-[#263F35]">
+                      <ShieldCheck className="h-5 w-5 text-[#263F35]" aria-hidden="true" />
+                      <h2>
+                        {officerStatus?.needsBootstrap
+                          ? t('onboarding.officerBootstrapTitle')
+                          : t('onboarding.officerAuthTitle')}
+                      </h2>
+                    </div>
+                    {officerStatus?.needsBootstrap && (
+                      <p className="text-xs leading-relaxed text-[#3E5246]">
+                        {t('onboarding.officerBootstrapDesc')}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {loadingStatus ? (
+                  <p className="text-xs text-[#607565]">{t('onboarding.officerAuthChecking')}</p>
+                ) : (
+                  <>
+                    <div>
+                      <label
+                        htmlFor="officer-id-select"
+                        className="block text-xs font-medium text-[#263F35]"
+                      >
+                        {t('onboarding.officerSelectLabel')}
+                      </label>
+                      <select
+                        id="officer-id-select"
+                        value={selectedOfficerId}
+                        onChange={(e) => setSelectedOfficerId(e.target.value)}
+                        className="mt-1.5 w-full min-h-[44px] rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none"
+                      >
+                        {(officerStatus?.presets ?? [
+                          {
+                            officer_id: 'PTG-04',
+                            officer_name: 'Surya Handoko',
+                            post_name: 'Pos Cibodas',
+                            role_level: 'petugas',
+                          },
+                        ]).map((preset) => (
+                          <option key={preset.officer_id} value={preset.officer_id}>
+                            {preset.officer_id} · {preset.officer_name} ({preset.post_name})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="officer-passcode-input"
+                        className="block text-xs font-medium text-[#263F35]"
+                      >
+                        {t('onboarding.officerPasscodeLabel')}
+                      </label>
+                      <input
+                        id="officer-passcode-input"
+                        type="password"
+                        value={passcode}
+                        onChange={(e) => setPasscode(e.target.value)}
+                        placeholder={t('onboarding.officerPasscodePlaceholder')}
+                        className="mt-1.5 w-full min-h-[44px] rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3.5 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none"
+                      />
+                    </div>
+                  </>
+                )}
+
+                {officerError && (
+                  <p role="alert" className="text-xs font-medium text-[#8C3B2B]">
+                    {officerError}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap gap-2.5">
+                  <button
+                    type="submit"
+                    disabled={loadingStatus || submittingOfficer}
+                    data-testid="officer-login-submit"
+                    className="flex-1 min-h-[44px] rounded-xl bg-[#263F35] px-4 py-2 text-sm font-medium text-[#F7F5ED] hover:bg-[#1E332B] disabled:opacity-50"
+                  >
+                    {officerStatus?.needsBootstrap
+                      ? t('onboarding.officerBootstrapBtn')
+                      : t('onboarding.officerLoginBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOfficerPanelOpen(false);
+                      setOfficerError(null);
+                      setPasscode('');
+                    }}
+                    className="min-h-[44px] rounded-xl border border-[#263F35]/20 px-4 py-2 text-sm font-medium text-[#263F35] hover:bg-[#EAE9DD]"
+                  >
+                    {t('onboarding.officerCancelBtn')}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       </main>

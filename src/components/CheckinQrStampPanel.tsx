@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { Camera, Check, Clock, Copy, Mountain, ShieldCheck } from 'lucide-react';
-import { getMountainName, getTrailInfo, getTrailName } from '../constants/mountains';
+import { MOUNTAIN_REGISTRY, getMountainName, getTrailInfo, getTrailName } from '../constants/mountains';
 import { useI18n } from '../i18n/I18nContext';
 import type {
   ExpectedWasteItem,
   ExpeditionRecord,
+  MountainRegistry,
   VerificationRecord,
 } from '../types/huluguard';
 import {
@@ -18,6 +19,7 @@ interface CheckinQrStampPanelProps {
   expedition: ExpeditionRecord;
   expectedWaste: ExpectedWasteItem[];
   verifications: VerificationRecord[];
+  mountainCatalog?: MountainRegistry[];
   onJumpToLogistics: () => void;
 }
 
@@ -25,6 +27,7 @@ export const CheckinQrStampPanel: React.FC<CheckinQrStampPanelProps> = ({
   expedition,
   expectedWaste,
   verifications,
+  mountainCatalog = MOUNTAIN_REGISTRY,
   onJumpToLogistics,
 }) => {
   const { t, formatDate } = useI18n();
@@ -50,7 +53,11 @@ export const CheckinQrStampPanel: React.FC<CheckinQrStampPanelProps> = ({
     [verifications, expedition.id]
   );
 
-  const trailInfo = getTrailInfo(expedition.mountain_id, expedition.trail_id);
+  const trailInfo = getTrailInfo(
+    expedition.mountain_id,
+    expedition.trail_id,
+    mountainCatalog
+  );
 
   const handleCopyPayload = async () => {
     try {
@@ -118,10 +125,10 @@ export const CheckinQrStampPanel: React.FC<CheckinQrStampPanelProps> = ({
             <div>
               <div className="flex items-center gap-1 font-medium text-[#263F35]">
                 <Mountain className="h-3.5 w-3.5 text-[#607565]" aria-hidden="true" />
-                <span>{getMountainName(expedition.mountain_id)}</span>
+                <span>{getMountainName(expedition.mountain_id, mountainCatalog)}</span>
               </div>
               <div className="text-[#3E5246]">
-                {getTrailName(expedition.mountain_id, expedition.trail_id)} ·{' '}
+                {getTrailName(expedition.mountain_id, expedition.trail_id, mountainCatalog)} ·{' '}
                 {formatDate(expedition.expedition_date)}
               </div>
               {trailInfo && (

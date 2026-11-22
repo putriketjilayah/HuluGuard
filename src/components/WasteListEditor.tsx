@@ -15,6 +15,7 @@ interface WasteListEditorProps {
   items: (CheckinItem | DescentWasteItem)[];
   expectedWaste?: ExpectedWasteItem[];
   confirmedNotice: boolean;
+  isSaving?: boolean;
   onAddManualItem: () => void;
   onAdjustQuantity: (itemId: string, delta: number) => void;
   onChangeClass: (itemId: string, nextClass: WasteClassId) => void;
@@ -28,6 +29,7 @@ export const WasteListEditor: React.FC<WasteListEditorProps> = ({
   items,
   expectedWaste = [],
   confirmedNotice,
+  isSaving = false,
   onAddManualItem,
   onAdjustQuantity,
   onChangeClass,
@@ -37,6 +39,16 @@ export const WasteListEditor: React.FC<WasteListEditorProps> = ({
 }) => {
   const { t } = useI18n();
   const isLogistics = stage === 'LOGISTICS';
+
+  const confirmBtnLabel = isSaving
+    ? t('cv.savingConfirmBtn')
+    : confirmedNotice
+    ? isLogistics
+      ? t('cv.logisticsConfirmedBtn')
+      : t('cv.descentConfirmedBtn')
+    : isLogistics
+    ? t('cv.confirmLogisticsBtn')
+    : t('cv.confirmDescentBtn');
 
   return (
     <div className="space-y-5">
@@ -60,7 +72,10 @@ export const WasteListEditor: React.FC<WasteListEditorProps> = ({
             {t('cv.emptyItemsNotice')}
           </p>
         ) : (
-          <ul className="space-y-3" data-testid={isLogistics ? 'logistics-items-list' : 'descent-items-list'}>
+          <ul
+            className="space-y-3"
+            data-testid={isLogistics ? 'logistics-items-list' : 'descent-items-list'}
+          >
             {items.map((item) => {
               const classLabel = t(`wasteClasses.${item.class_name}`);
               const isReusable = 'is_reusable' in item ? item.is_reusable : false;
@@ -165,7 +180,10 @@ export const WasteListEditor: React.FC<WasteListEditorProps> = ({
         )}
 
         {confirmedNotice && (
-          <div className="rounded-xl border border-[#263F35]/20 bg-[#EAE9DD]/75 p-4 flex items-start gap-3">
+          <div
+            data-testid={isLogistics ? 'logistics-confirmed-banner' : 'descent-confirmed-banner'}
+            className="rounded-xl border border-[#263F35]/20 bg-[#EAE9DD]/75 p-4 flex items-start gap-3"
+          >
             <CheckCircle2 className="h-5 w-5 text-[#263F35] shrink-0 mt-0.5" aria-hidden="true" />
             <div className="space-y-0.5 text-xs">
               <p className="text-sm font-semibold text-[#263F35]">
@@ -180,10 +198,21 @@ export const WasteListEditor: React.FC<WasteListEditorProps> = ({
 
         <button
           type="button"
+          disabled={isSaving}
+          aria-pressed={confirmedNotice}
+          data-confirmed={confirmedNotice ? 'true' : 'false'}
+          data-testid={isLogistics ? 'confirm-logistics-btn' : 'confirm-descent-btn'}
           onClick={() => void onConfirmList()}
-          className="w-full sm:w-auto min-h-[46px] rounded-xl bg-[#263F35] px-5 py-2.5 text-sm font-medium text-[#F7F5ED] transition-colors hover:bg-[#1E332B]"
+          className={`inline-flex w-full sm:w-auto min-h-[46px] items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-medium transition-all disabled:opacity-60 ${
+            confirmedNotice
+              ? 'bg-[#1F513B] text-[#F7F5ED] border border-[#263F35] ring-2 ring-[#263F35]/25'
+              : 'bg-[#263F35] text-[#F7F5ED] hover:bg-[#1E332B]'
+          }`}
         >
-          {isLogistics ? t('cv.confirmLogisticsBtn') : t('cv.confirmDescentBtn')}
+          {confirmedNotice && (
+            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+          )}
+          <span>{confirmBtnLabel}</span>
         </button>
       </div>
 

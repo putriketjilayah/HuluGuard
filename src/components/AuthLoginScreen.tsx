@@ -1,22 +1,16 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ArrowLeft,
-  CheckCircle2,
-  QrCode,
-  RefreshCw,
+  KeyRound,
   ShieldAlert,
   Smartphone,
   WifiOff,
 } from 'lucide-react';
 import type { OfflineAppState } from '../hooks/useOfflineStatus';
 import { useI18n } from '../i18n/I18nContext';
-import { createQrLoginSession, requestOtpDemo } from '../services/authService';
-import type { AuthMethod, HikerPhone, HikerProfile, QrLoginSession } from '../types/huluguard';
-import {
-  buildQrPairingPayload,
-  isQrSessionValid,
-  normalizePhoneE164,
-} from '../utils/hikerDomain';
+import { requestOtpDemo } from '../services/authService';
+import type { AuthMethod, HikerPhone, HikerProfile } from '../types/huluguard';
+import { normalizePhoneE164 } from '../utils/hikerDomain';
 
 interface AuthLoginScreenProps {
   offlineState: OfflineAppState;
@@ -28,48 +22,10 @@ interface AuthLoginScreenProps {
     fullName: string;
     existingHikerUuid: string | null;
   }) => Promise<void>;
-  onCompleteQrDemoAuth: (session: QrLoginSession) => Promise<void>;
-}
-
-/**
- * Deterministic SVG visual matrix encoding only non-sensitive ephemeral pairing metadata.
- */
-function buildDeterministicMatrix(seedText: string, size = 21): boolean[][] {
-  let hash = 2166136261;
-  for (let i = 0; i < seedText.length; i++) {
-    hash ^= seedText.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-
-  const grid: boolean[][] = Array.from({ length: size }, () => Array(size).fill(false));
-
-  const drawFinder = (r0: number, c0: number) => {
-    for (let r = 0; r < 7; r++) {
-      for (let c = 0; c < 7; c++) {
-        const isBorder = r === 0 || r === 6 || c === 0 || c === 6;
-        const isInner = r >= 2 && r <= 4 && c >= 2 && c <= 4;
-        grid[r0 + r][c0 + c] = isBorder || isInner;
-      }
-    }
-  };
-
-  drawFinder(0, 0);
-  drawFinder(0, size - 7);
-  drawFinder(size - 7, 0);
-
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c < size; c++) {
-      const inTopLeft = r < 8 && c < 8;
-      const inTopRight = r < 8 && c >= size - 8;
-      const inBottomLeft = r >= size - 8 && c < 8;
-      if (inTopLeft || inTopRight || inBottomLeft) continue;
-
-      hash = Math.imul(hash ^ (r * 31 + c * 17), 16777619);
-      grid[r][c] = (hash >>> 0) % 2 === 0;
-    }
-  }
-
-  return grid;
+  onCompletePasswordAuth: (params: {
+    identity: string;
+    password: string;
+  }) => Promise<{ ok: boolean; errorMessage?: string }>;
 }
 
 export const AuthLoginScreen: React.FC<AuthLoginScreenProps> = ({
@@ -78,7 +34,7 @@ export const AuthLoginScreen: React.FC<AuthLoginScreenProps> = ({
   existingHikers,
   onBack,
   onCompleteOtpAuth,
-  onCompleteQrDemoAuth,
+  onCompletePasswordAuth,
 }) => {
   const { t } = useI18n();
   const [method, setMethod] = useState<AuthMethod>('otp');
@@ -93,10 +49,11 @@ export const AuthLoginScreen: React.FC<AuthLoginScreenProps> = ({
   const [otpError, setOtpError] = useState<string | null>(null);
   const [submittingOtp, setSubmittingOtp] = useState(false);
 
-  // Method B: QR Pairing Session
-  const [qrSession, setQrSession] = useState<QrLoginSession>(() => createQrLoginSession(120));
-  const [secondsRemaining, setSecondsRemaining] = useState(120);
-  const [qrStatusNotice, setQrStatusNotice] = useState<string | null>(null);
+  // Method B: Password Login
+  const [identityInput, setIdentityInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [submittingPassword, setSubmittingPassword] = useState(false);
 
   const matchedExistingHiker = useMemo(() => {
     const e164 = normalizePhoneE164(rawPhone);
@@ -105,22 +62,6 @@ export const AuthLoginScreen: React.FC<AuthLoginScreenProps> = ({
     if (!phoneMatch) return null;
     return existingHikers.find((h) => h.id === phoneMatch.hiker_id) ?? null;
   }, [rawPhone, existingPhones, existingHikers]);
-
-  useEffect(() => {
-    if (method !== 'qr') return;
-    const interval = window.setInterval(() => {
-      const rem = Math.max(0, Math.ceil((Date.parse(qrSession.expires_at) - Date.now()) / 1000));
-      setSecondsRemaining(rem);
-      if (rem === 0 && qrSession.status === 'PENDING') {
-        setQrSession((prev) => ({ ...prev, status: 'EXPIRED' }));
-      }
-    }, 1000);
-    return () => window.clearInterval(interval);
-  }, [method, qrSession.expires_at, qrSession.status]);
-
-  const qrPayload = useMemo(() => buildQrPairingPayload(qrSession), [qrSession]);
-  const qrMatrix = useMemo(() => buildDeterministicMatrix(qrPayload), [qrPayload]);
-  const qrIsValid = isQrSessionValid(qrSession);
 
   const handleRequestOtp = (e: React.FormEvent) => {
     e.preventDefault();
@@ -171,27 +112,31 @@ export const AuthLoginScreen: React.FC<AuthLoginScreenProps> = ({
     }
   };
 
-  const handleRegenerateQr = () => {
-    const next = createQrLoginSession(120);
-    setQrSession(next);
-    setSecondsRemaining(120);
-    setQrStatusNotice(null);
-  };
+  const handleSubmitPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasswordError(null);
 
-  const handleSimulateQrApprove = async () => {
-    if (!isQrSessionValid(qrSession)) return;
-    const approved: QrLoginSession = {
-      ...qrSession,
-      status: 'APPROVED',
-    };
-    setQrSession(approved);
-    setQrStatusNotice(t('auth.qrApprovedStatus'));
-    await onCompleteQrDemoAuth(approved);
-  };
+    if (!identityInput.trim()) {
+      setPasswordError(t('auth.passwordAccountNotFound'));
+      return;
+    }
+    if (passwordInput.length < 6) {
+      setPasswordError(t('settings.passwordLengthError'));
+      return;
+    }
 
-  const handleSimulateQrReject = () => {
-    setQrSession((prev) => ({ ...prev, status: 'REJECTED' }));
-    setQrStatusNotice(t('auth.qrRejectedStatus'));
+    setSubmittingPassword(true);
+    try {
+      const res = await onCompletePasswordAuth({
+        identity: identityInput.trim(),
+        password: passwordInput,
+      });
+      if (!res.ok) {
+        setPasswordError(res.errorMessage ?? t('auth.passwordAccountNotFound'));
+      }
+    } finally {
+      setSubmittingPassword(false);
+    }
   };
 
   return (
@@ -240,7 +185,7 @@ export const AuthLoginScreen: React.FC<AuthLoginScreenProps> = ({
             </p>
           </div>
 
-          {/* Method Switch Tabs */}
+          {/* Method Switch Tabs: Phone OTP + Password (QR Login removed per #1) */}
           <div
             role="tablist"
             aria-label={t('auth.title')}
@@ -264,16 +209,16 @@ export const AuthLoginScreen: React.FC<AuthLoginScreenProps> = ({
             <button
               type="button"
               role="tab"
-              aria-selected={method === 'qr'}
-              onClick={() => setMethod('qr')}
+              aria-selected={method === 'password'}
+              onClick={() => setMethod('password')}
               className={`min-h-[44px] flex items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                method === 'qr'
+                method === 'password'
                   ? 'bg-[#263F35] text-[#F7F5ED]'
                   : 'text-[#3E5246] hover:text-[#263F35]'
               }`}
             >
-              <QrCode className="h-4 w-4" aria-hidden="true" />
-              <span>{t('auth.tabQr')}</span>
+              <KeyRound className="h-4 w-4" aria-hidden="true" />
+              <span>{t('auth.tabPassword')}</span>
             </button>
           </div>
 
@@ -407,107 +352,57 @@ export const AuthLoginScreen: React.FC<AuthLoginScreenProps> = ({
             </form>
           )}
 
-          {/* METHOD B: Log in with QR */}
-          {method === 'qr' && (
-            <div className="space-y-5">
-              <div className="space-y-1.5">
-                <h2 className="text-base font-semibold text-[#263F35]">
-                  {t('auth.qrTitle')}
-                </h2>
-                <p className="text-sm leading-relaxed text-[#3E5246]">
-                  {t('auth.qrDescription')}
+          {/* METHOD B: Account Password */}
+          {method === 'password' && (
+            <form onSubmit={(e) => void handleSubmitPassword(e)} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="auth-password-identity"
+                  className="block text-sm font-medium text-[#263F35]"
+                >
+                  {t('auth.passwordIdentityLabel')}
+                </label>
+                <input
+                  id="auth-password-identity"
+                  type="text"
+                  value={identityInput}
+                  onChange={(e) => setIdentityInput(e.target.value)}
+                  placeholder={t('auth.passwordIdentityPlaceholder')}
+                  className="mt-1.5 w-full min-h-[44px] rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3.5 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="auth-password-secret"
+                  className="block text-sm font-medium text-[#263F35]"
+                >
+                  {t('auth.passwordInputLabel')}
+                </label>
+                <input
+                  id="auth-password-secret"
+                  type="password"
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder={t('auth.passwordInputPlaceholder')}
+                  className="mt-1.5 w-full min-h-[44px] rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3.5 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none"
+                />
+              </div>
+
+              {passwordError && (
+                <p role="alert" className="text-sm font-medium text-[#8C3B2B]">
+                  {passwordError}
                 </p>
-              </div>
+              )}
 
-              <div className="flex flex-col sm:flex-row items-center gap-6 rounded-2xl border border-[#263F35]/12 bg-[#EAE9DD]/45 p-5">
-                {/* Deterministic Ephemeral Pairing QR SVG */}
-                <div className="shrink-0 rounded-xl bg-white p-3 border border-[#263F35]/15">
-                  <svg
-                    width="148"
-                    height="148"
-                    viewBox="0 0 21 21"
-                    role="img"
-                    aria-label={t('auth.qrTitle')}
-                    className={qrIsValid ? 'opacity-100' : 'opacity-35'}
-                  >
-                    <rect width="21" height="21" fill="#FFFFFF" />
-                    {qrMatrix.map((row, r) =>
-                      row.map((cell, c) =>
-                        cell ? (
-                          <rect
-                            key={`${r}-${c}`}
-                            x={c}
-                            y={r}
-                            width={1}
-                            height={1}
-                            fill="#263F35"
-                          />
-                        ) : null
-                      )
-                    )}
-                  </svg>
-                </div>
-
-                <div className="flex-1 space-y-3 text-xs text-[#3E5246]">
-                  <p className="leading-relaxed">{t('auth.qrSecurityNote')}</p>
-
-                  <div className="font-mono text-[#263F35] space-y-1">
-                    <div>
-                      session: {qrSession.session_id.slice(0, 8)}… · nonce: {qrSession.nonce.slice(0, 8)}…
-                    </div>
-                    <div>
-                      {qrIsValid ? (
-                        <span>
-                          {t('auth.qrExpiresIn')}{' '}
-                          <strong className="tabular-nums">{secondsRemaining}</strong>{' '}
-                          {t('auth.qrSeconds')}
-                        </span>
-                      ) : (
-                        <span className="text-[#8C3B2B] font-sans font-medium">
-                          {t('auth.qrExpired')}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {qrStatusNotice ? (
-                    <div className="flex items-center gap-2 text-xs font-medium text-[#263F35]">
-                      <CheckCircle2 className="h-4 w-4 text-[#263F35]" aria-hidden="true" />
-                      <span>{qrStatusNotice}</span>
-                    </div>
-                  ) : (
-                    <p className="text-xs text-[#607565]">{t('common.qrWaitingStatus')}</p>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex flex-col sm:flex-row flex-wrap gap-3">
-                <button
-                  type="button"
-                  disabled={!qrIsValid || !offlineState.isOnline}
-                  onClick={() => void handleSimulateQrApprove()}
-                  className="flex-1 min-h-[44px] rounded-xl bg-[#263F35] px-4 py-2.5 text-sm font-medium text-[#F7F5ED] hover:bg-[#1E332B] disabled:opacity-50"
-                >
-                  {t('auth.qrSimulateApprove')}
-                </button>
-                <button
-                  type="button"
-                  disabled={!qrIsValid}
-                  onClick={handleSimulateQrReject}
-                  className="min-h-[44px] rounded-xl border border-[#263F35]/20 px-4 py-2.5 text-sm font-medium text-[#263F35] hover:bg-[#EAE9DD] disabled:opacity-50"
-                >
-                  {t('auth.qrSimulateReject')}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleRegenerateQr}
-                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-[#263F35]/20 px-4 py-2.5 text-sm font-medium text-[#263F35] hover:bg-[#EAE9DD]"
-                >
-                  <RefreshCw className="h-4 w-4" aria-hidden="true" />
-                  <span>{t('auth.qrGenerateNew')}</span>
-                </button>
-              </div>
-            </div>
+              <button
+                type="submit"
+                disabled={!offlineState.isOnline || submittingPassword}
+                className="w-full min-h-[46px] rounded-xl bg-[#263F35] px-5 py-2.5 text-sm font-medium text-[#F7F5ED] transition-colors hover:bg-[#1E332B] disabled:opacity-50"
+              >
+                {t('auth.passwordLoginBtn')}
+              </button>
+            </form>
           )}
 
           {/* Data Consent Transparency Footer */}

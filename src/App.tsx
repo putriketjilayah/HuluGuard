@@ -1,32 +1,41 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell } from './components/AppShell';
 import { AuthLoginScreen } from './components/AuthLoginScreen';
 import { ExpeditionsPage, type ExpeditionSubTab } from './components/ExpeditionsPage';
 import { HikerHome } from './components/HikerHome';
 import { HistoryPage } from './components/HistoryPage';
-import { HotspotMapReportPage } from './components/HotspotMapReportPage';
 import { InspectionsPage } from './components/InspectionsPage';
 import { OfficerHome } from './components/OfficerHome';
 import { ProfilePage } from './components/ProfilePage';
 import { RoleSelector } from './components/RoleSelector';
 import { SettingsPage } from './components/SettingsPage';
-import { DEFAULT_APP_SETTINGS, DEMO_HIKER_RAKA_UUID } from './data/demoData';
+import { MOUNTAIN_REGISTRY } from './constants/mountains';
+import { DEFAULT_APP_SETTINGS } from './data/demoData';
 import { useOfflineStatus } from './hooks/useOfflineStatus';
 import { I18nProvider } from './i18n/I18nContext';
 import {
   createAccountForPhone,
+  deleteHikerAccountOnServer,
   detectDeviceLabel,
+  logoutHikerServerSession,
+  logoutOfficerServerSession,
+  registerOrLoginHikerToken,
+  updateHikerPasswordOnServer,
+  verifyOfficerBearerSession,
 } from './services/authService';
 import {
   buildExpeditionSyncQueueItem,
-  buildHotspotSyncQueueItem,
   buildProfileSyncQueueItem,
+  fetchMountainCatalogFromServer,
+  importMountainCatalogOnServer,
   runHybridCloudSync,
+  updateTrailStatusOnServer,
 } from './services/syncService';
 import {
   clearAllLocalData,
   deleteExpeditionPhoto,
   deleteExpeditionRecord,
+  deleteHikerAccountLocal,
   initializeOfflineStore,
   loadAllStoreData,
   loginWithDemoSession,
@@ -39,7 +48,7 @@ import {
   saveExpeditionPhoto,
   saveExpeditionRecord,
   saveHikerAccountBundle,
-  saveHotspotReport,
+  saveMountainCatalogCache,
   saveSession,
   saveSettings,
   saveVerificationStamp,
@@ -56,20 +65,24 @@ import type {
   ExpeditionRecord,
   HikerPhone,
   HikerProfile,
-  HotspotReport,
   LanguageCode,
+  MountainCatalogAuditEntry,
+  MountainRegistry,
+  OfficerSession,
   PointLedgerEntry,
-  QrLoginSession,
   SyncLogEntry,
   SyncQueueItem,
+  TrailOperationalStatus,
   TrustedDevice,
-  UserRole,
   VerificationRecord,
   VerificationStatusCode,
   WasteClassId,
 } from './types/huluguard';
-import { applyOfficerDescentVerification } from './utils/descentVerificationDomain';
-import { detectSyncConflict, generateUuid } from './utils/hikerDomain';
+import {
+  applyOfficerDescentRevision,
+  applyOfficerDescentVerification,
+} from './utils/descentVerificationDomain';
+import { detectSyncConflict, generateUuid, normalizePhoneE164 } from './utils/hikerDomain';
 import { applyOfficerCheckinVerification } from './utils/qrStampDomain';
 
 type ViewMode = 'onboarding' | 'auth' | 'app';
@@ -94,10 +107,17 @@ export default function App() {
   const [descentWaste, setDescentWaste] = useState<DescentWasteItem[]>([]);
   const [verifications, setVerifications] = useState<VerificationRecord[]>([]);
   const [pointLedger, setPointLedger] = useState<PointLedgerEntry[]>([]);
-  const [hotspots, setHotspots] = useState<HotspotReport[]>([]);
   const [syncQueue, setSyncQueue] = useState<SyncQueueItem[]>([]);
   const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
   const [activeSession, setActiveSession] = useState<AuthSession | null>(null);
+  const [mountainCatalog, setMountainCatalog] = useState<MountainRegistry[]>(MOUNTAIN_REGISTRY);
+  const [catalogAudits, setCatalogAudits] = useState<MountainCatalogAuditEntry[]>([]);
+
+  // In-memory-only server-issued tokens (NEVER stored in IndexedDB/localStorage)
+  const [hikerToken, setHikerToken] = useState<string | null>(null);
+  const [officerToken, setOfficerToken] = useState<string | null>(null);
+  const [officerSession, setOfficerSession] = useState<OfficerSession | null>(null);
+  const isSyncingRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.lang = settings.preferred_language === 'en' ? 'en' : 'id';
@@ -111,7 +131,15 @@ export default function App() {
         const data = await initializeOfflineStore();
         if (cancelled) return;
 
-        setSettings(data.settings);
+        // Enforce role boundary: Officer access requires an active verified server token in memory.
+        // On boot/refresh, never honor an unverified persisted 'petugas' role.
+        let safeSettings = data.settings;
+        if (safeSettings.active_role === 'petugas') {
+          safeSettings = { ...safeSettings, active_role: 'pendaki' };
+          await saveSettings(safeSettings);
+        }
+
+        setSettings(safeSettings);
         setHikers(data.hikers);
         setPhones(data.phones);
         setDevices(data.devices);
@@ -122,10 +150,11 @@ export default function App() {
         setDescentWaste(data.descentWaste);
         setVerifications(data.verifications);
         setPointLedger(data.pointLedger);
-        setHotspots(data.hotspots);
         setSyncQueue(data.syncQueue);
         setSyncLogs(data.syncLogs);
         setActiveSession(data.activeSession);
+        setMountainCatalog(data.mountainCatalog);
+        setCatalogAudits(data.catalogAudits);
 
         const params = new URLSearchParams(window.location.search);
         const autostart = params.get('autostart') === '1';
@@ -141,6 +170,19 @@ export default function App() {
           data.hikers.some((h) => h.id === data.activeSession?.hiker_uuid)
         ) {
           setViewMode('app');
+        }
+
+        // Refresh official national mountain catalog from server when reachable
+        if (navigator.onLine) {
+          const remoteCatalog = await fetchMountainCatalogFromServer();
+          if (!cancelled && remoteCatalog.ok && remoteCatalog.mountains) {
+            setMountainCatalog(remoteCatalog.mountains);
+            setCatalogAudits(remoteCatalog.audits ?? []);
+            await saveMountainCatalogCache(
+              remoteCatalog.mountains,
+              remoteCatalog.audits ?? []
+            );
+          }
         }
       } catch {
         if (!cancelled) {
@@ -169,6 +211,12 @@ export default function App() {
     return hikers[0] ?? null;
   }, [activeSession, hikers]);
 
+  // Effective role guard: never expose petugas view without verified officerSession & token
+  const effectiveRole =
+    settings.active_role === 'petugas' && officerSession && officerToken
+      ? 'petugas'
+      : 'pendaki';
+
   const reloadStore = async () => {
     const data = await loadAllStoreData();
     setSettings(data.settings);
@@ -182,11 +230,34 @@ export default function App() {
     setDescentWaste(data.descentWaste);
     setVerifications(data.verifications);
     setPointLedger(data.pointLedger);
-    setHotspots(data.hotspots);
     setSyncQueue(data.syncQueue);
     setSyncLogs(data.syncLogs);
     setActiveSession(data.activeSession);
+    setMountainCatalog(data.mountainCatalog);
+    setCatalogAudits(data.catalogAudits);
     return data;
+  };
+
+  const ensureHikerServerToken = async (
+    targetHiker: HikerProfile | null
+  ): Promise<string | null> => {
+    if (hikerToken) return hikerToken;
+    if (!targetHiker || !offlineState.isOnline) return null;
+    if (targetHiker.password_configured) {
+      return null;
+    }
+    const authRes = await registerOrLoginHikerToken({
+      hikerUuid: targetHiker.id,
+      hikerId: targetHiker.hiker_id,
+      fullName: targetHiker.full_name,
+      preferredLanguage: targetHiker.preferred_language,
+      mode: 'otp',
+    });
+    if (authRes.ok && authRes.token) {
+      setHikerToken(authRes.token);
+      return authRes.token;
+    }
+    return null;
   };
 
   const handleChangeLanguage = async (lang: LanguageCode) => {
@@ -197,7 +268,7 @@ export default function App() {
     setSettings(nextSettings);
     await saveSettings(nextSettings);
 
-    if (activeHiker) {
+    if (activeHiker && activeSession) {
       const updatedProfile: HikerProfile = {
         ...activeHiker,
         preferred_language: lang,
@@ -218,7 +289,7 @@ export default function App() {
     }
   };
 
-  const handleQuickStartDemo = async (chosenRole: UserRole) => {
+  const handleEnterHikerWorkspace = async () => {
     let currentHikers = hikers;
     let sessionToKeep = activeSession;
     if (currentHikers.length === 0) {
@@ -229,10 +300,53 @@ export default function App() {
     }
 
     const resolvedSession = sessionToKeep ?? (await loginWithDemoSession());
+    const targetHiker =
+      currentHikers.find((h) => h.id === resolvedSession.hiker_uuid) ?? currentHikers[0] ?? null;
+
     const nextSettings: AppSettings = {
       ...settings,
-      active_role: chosenRole,
+      active_role: 'pendaki',
       demo_seeded: true,
+    };
+    await saveSettings(nextSettings);
+    setSettings(nextSettings);
+    setActiveSession(resolvedSession);
+    setActivePage('beranda');
+    setViewMode('app');
+
+    if (targetHiker && !targetHiker.password_configured && navigator.onLine) {
+      void ensureHikerServerToken(targetHiker);
+    }
+  };
+
+  const handleEnterOfficerWorkspace = async (params: {
+    token: string;
+    session: OfficerSession;
+  }) => {
+    const check = await verifyOfficerBearerSession(params.token);
+    if (!check.valid || !check.session) {
+      return;
+    }
+    setOfficerToken(params.token);
+    setOfficerSession(check.session);
+
+    let currentHikers = hikers;
+    let resolvedSession = activeSession;
+    if (currentHikers.length === 0) {
+      await resetToDemoData();
+      const fresh = await reloadStore();
+      currentHikers = fresh.hikers;
+      resolvedSession = fresh.activeSession;
+    }
+    if (!resolvedSession) {
+      resolvedSession = await loginWithDemoSession();
+    }
+
+    const nextSettings: AppSettings = {
+      ...settings,
+      active_role: 'petugas',
+      officer_id: check.session.officer_id,
+      officer_name: check.session.officer_name,
     };
     await saveSettings(nextSettings);
     setSettings(nextSettings);
@@ -275,6 +389,20 @@ export default function App() {
         const nextSettings: AppSettings = { ...settings, active_role: 'pendaki' };
         await saveSettings(nextSettings);
         await reloadStore();
+        setOfficerToken(null);
+        setOfficerSession(null);
+        if (offlineState.isOnline) {
+          const authRes = await registerOrLoginHikerToken({
+            hikerUuid: existing.id,
+            hikerId: existing.hiker_id,
+            fullName: existing.full_name,
+            preferredLanguage: existing.preferred_language,
+            mode: 'otp',
+          });
+          if (authRes.ok && authRes.token) {
+            setHikerToken(authRes.token);
+          }
+        }
         setActivePage('beranda');
         setViewMode('app');
         return;
@@ -303,46 +431,104 @@ export default function App() {
     await saveSession(created.session);
     await saveSettings({ ...settings, active_role: 'pendaki' });
     await reloadStore();
+    setOfficerToken(null);
+    setOfficerSession(null);
+
+    if (offlineState.isOnline) {
+      const authRes = await registerOrLoginHikerToken({
+        hikerUuid: created.profile.id,
+        hikerId: created.profile.hiker_id,
+        fullName: created.profile.full_name,
+        preferredLanguage: created.profile.preferred_language,
+        mode: 'otp',
+      });
+      if (authRes.ok && authRes.token) {
+        setHikerToken(authRes.token);
+      }
+    }
+
     setActivePage('beranda');
     setViewMode('app');
   };
 
-  const handleCompleteQrDemoAuth = async (_qrSession: QrLoginSession) => {
-    let targetHiker = hikers.find((h) => h.id === DEMO_HIKER_RAKA_UUID) ?? hikers[0];
-    if (!targetHiker) {
-      await resetToDemoData();
-      const fresh = await reloadStore();
-      targetHiker = fresh.hikers[0];
+  const handleCompletePasswordAuth = async (params: {
+    identity: string;
+    password: string;
+  }): Promise<{ ok: boolean; errorMessage?: string }> => {
+    const cleanIdentity = params.identity.trim();
+    const upperIdentity = cleanIdentity.toUpperCase();
+    const normalizedPhone = normalizePhoneE164(cleanIdentity);
+
+    const phoneMatch = normalizedPhone
+      ? phones.find((p) => p.phone_number === normalizedPhone)
+      : undefined;
+
+    const matchedHiker =
+      (phoneMatch ? hikers.find((h) => h.id === phoneMatch.hiker_id) : undefined) ??
+      hikers.find((h) => h.hiker_id.toUpperCase() === upperIdentity) ??
+      hikers.find((h) => h.full_name.trim().toLowerCase() === cleanIdentity.toLowerCase()) ??
+      null;
+
+    if (!matchedHiker) {
+      return {
+        ok: false,
+        errorMessage: 'Akun pendaki tidak ditemukan di perangkat ini. Gunakan OTP terlebih dahulu untuk mendaftar.',
+      };
+    }
+
+    if (!offlineState.isOnline) {
+      return {
+        ok: false,
+        errorMessage: 'Login kata sandi memerlukan koneksi ke server autentikasi.',
+      };
+    }
+
+    const authRes = await registerOrLoginHikerToken({
+      hikerUuid: matchedHiker.id,
+      hikerId: matchedHiker.hiker_id,
+      fullName: matchedHiker.full_name,
+      preferredLanguage: matchedHiker.preferred_language,
+      password: params.password,
+      mode: 'password',
+    });
+
+    if (!authRes.ok || !authRes.token) {
+      return {
+        ok: false,
+        errorMessage: authRes.errorMessage ?? 'Kata sandi salah atau belum dikonfigurasi.',
+      };
     }
 
     const nowIso = new Date().toISOString();
     const deviceId = generateUuid();
     const device: TrustedDevice = {
       id: deviceId,
-      hiker_id: targetHiker.id,
-      device_name: `QR Paired · ${detectDeviceLabel()}`,
+      hiker_id: matchedHiker.id,
+      device_name: detectDeviceLabel(),
       device_status: 'TRUSTED',
       last_active_at: nowIso,
       created_at: nowIso,
       is_current_device: true,
     };
-
     const session: AuthSession = {
       session_id: generateUuid(),
-      hiker_uuid: targetHiker.id,
-      hiker_id: targetHiker.hiker_id,
-      method: 'qr',
-      is_demo: true,
+      hiker_uuid: matchedHiker.id,
+      hiker_id: matchedHiker.hiker_id,
+      method: 'password',
+      is_demo: false,
       authenticated_at: nowIso,
       device_id: deviceId,
     };
-
     await saveDeviceRecord(device);
     await saveSession(session);
     await saveSettings({ ...settings, active_role: 'pendaki' });
     await reloadStore();
+    setOfficerToken(null);
+    setOfficerSession(null);
+    setHikerToken(authRes.token);
     setActivePage('beranda');
     setViewMode('app');
+    return { ok: true };
   };
 
   const handleCreateExpedition = async (expedition: ExpeditionRecord) => {
@@ -436,10 +622,14 @@ export default function App() {
     verificationNote: string;
     qrPayloadDigest: string;
   }): Promise<boolean> => {
+    if (!officerSession || !officerToken) {
+      return false;
+    }
+
     const result = applyOfficerCheckinVerification({
       expedition: params.expedition,
-      officerId: settings.officer_id,
-      officerName: settings.officer_name,
+      officerId: officerSession.officer_id,
+      officerName: officerSession.officer_name,
       postName: params.postName,
       decision: params.decision,
       verificationNote: params.verificationNote,
@@ -448,6 +638,33 @@ export default function App() {
     if (!result.ok) {
       return false;
     }
+
+    if (offlineState.isOnline) {
+      try {
+        const resp = await fetch('/api/inspections/checkin-stamp', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${officerToken}`,
+          },
+          body: JSON.stringify({
+            expedition_id: result.expedition.id,
+            hiker_uuid: result.expedition.hiker_uuid,
+            mountain_id: result.expedition.mountain_id,
+            decision: result.expedition.checkin_status,
+            version: result.expedition.version,
+          }),
+        });
+        if (!resp.ok) {
+          if (resp.status === 401 || resp.status === 403) {
+            return false;
+          }
+        }
+      } catch {
+        // Offline-graceful: keep locally in IndexedDB with PENDING_SYNC
+      }
+    }
+
     await saveVerificationStamp({
       expedition: result.expedition,
       verification: result.verification,
@@ -465,6 +682,10 @@ export default function App() {
     postName: string;
     qrPayloadDigest: string;
   }): Promise<boolean> => {
+    if (!officerSession || !officerToken) {
+      return false;
+    }
+
     const expExpected = expectedWaste.filter(
       (ew) => ew.expedition_id === params.expedition.id
     );
@@ -478,14 +699,113 @@ export default function App() {
       reportedDescent: expReported,
       officerCounts: params.officerCounts,
       finalDecision: params.finalDecision,
-      officerId: settings.officer_id,
-      officerName: settings.officer_name,
+      officerId: officerSession.officer_id,
+      officerName: officerSession.officer_name,
       postName: params.postName,
       verificationNote: params.verificationNote,
       qrPayloadDigest: params.qrPayloadDigest,
     });
     if (!result.ok) {
       return false;
+    }
+
+    if (offlineState.isOnline) {
+      try {
+        const resp = await fetch('/api/inspections/descent-finalize', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${officerToken}`,
+          },
+          body: JSON.stringify({
+            expedition_id: result.expedition.id,
+            hiker_uuid: result.expedition.hiker_uuid,
+            mountain_id: result.expedition.mountain_id,
+            verification_status: result.expedition.verification_status,
+            points_earned: result.expedition.points_earned,
+            version: result.expedition.version,
+          }),
+        });
+        if (resp.status === 401 || resp.status === 403) {
+          return false;
+        }
+      } catch {
+        // Offline-graceful: keep locally in IndexedDB with PENDING_SYNC
+      }
+    }
+
+    await saveDescentVerification({
+      expedition: result.expedition,
+      descentItems: result.descentItems,
+      verification: result.verification,
+      ledgerEntry: result.ledgerEntry,
+      queueItem: result.queueItem,
+    });
+    await reloadStore();
+    return true;
+  };
+
+  const handleReviseDescent = async (params: {
+    expedition: ExpeditionRecord;
+    existingVerification: VerificationRecord;
+    officerCounts: Partial<Record<WasteClassId, number>>;
+    finalDecision: VerificationStatusCode;
+    revisionReason: string;
+    postName: string;
+    qrPayloadDigest: string;
+  }): Promise<boolean> => {
+    if (!officerSession || !officerToken) {
+      return false;
+    }
+
+    const expExpected = expectedWaste.filter(
+      (ew) => ew.expedition_id === params.expedition.id
+    );
+    const expReported = descentWaste.filter(
+      (dw) => dw.expedition_id === params.expedition.id
+    );
+
+    const result = applyOfficerDescentRevision({
+      expedition: params.expedition,
+      existingVerification: params.existingVerification,
+      expectedWaste: expExpected,
+      reportedDescent: expReported,
+      officerCounts: params.officerCounts,
+      finalDecision: params.finalDecision,
+      officerId: officerSession.officer_id,
+      officerName: officerSession.officer_name,
+      postName: params.postName,
+      revisionReason: params.revisionReason,
+      qrPayloadDigest: params.qrPayloadDigest,
+    });
+    if (!result.ok) {
+      return false;
+    }
+
+    if (offlineState.isOnline) {
+      try {
+        const resp = await fetch('/api/inspections/descent-revise', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${officerToken}`,
+          },
+          body: JSON.stringify({
+            expedition_id: result.expedition.id,
+            hiker_uuid: result.expedition.hiker_uuid,
+            mountain_id: result.expedition.mountain_id,
+            verification_status: result.expedition.verification_status,
+            points_earned: result.expedition.points_earned,
+            revision_reason: params.revisionReason,
+            version: result.expedition.version,
+          }),
+        });
+        if (resp.status === 401 || resp.status === 403) {
+          return false;
+        }
+      } catch {
+        // Offline-graceful: preserve locally with PENDING_SYNC
+      }
     }
 
     await saveDescentVerification({
@@ -504,15 +824,6 @@ export default function App() {
     await reloadStore();
   };
 
-  const handleSaveHotspot = async (hotspot: HotspotReport) => {
-    const queueItem = buildHotspotSyncQueueItem(
-      hotspot,
-      `Hotspot report: ${hotspot.area_label} (${hotspot.status})`
-    );
-    await saveHotspotReport(hotspot, queueItem);
-    await reloadStore();
-  };
-
   const handleUpdateFullName = async (fullName: string) => {
     if (!activeHiker) return;
     const updated: HikerProfile = {
@@ -526,6 +837,24 @@ export default function App() {
       updated,
       'HIKER_PROFILE',
       `Updated full name (${updated.hiker_id})`
+    );
+    await saveHikerAccountBundle({ profile: updated, queueItem });
+    await reloadStore();
+  };
+
+  const handleUpdateAvatar = async (dataUrl: string | null) => {
+    if (!activeHiker) return;
+    const updated: HikerProfile = {
+      ...activeHiker,
+      avatar_data_url: dataUrl,
+      updated_at: new Date().toISOString(),
+      sync_status: 'PENDING_SYNC',
+      version: activeHiker.version + 1,
+    };
+    const queueItem = buildProfileSyncQueueItem(
+      updated,
+      'HIKER_PROFILE',
+      `Updated profile avatar (${updated.hiker_id})`
     );
     await saveHikerAccountBundle({ profile: updated, queueItem });
     await reloadStore();
@@ -575,6 +904,39 @@ export default function App() {
     await reloadStore();
   };
 
+  const handleUpdatePassword = async (
+    newPassword: string
+  ): Promise<{ ok: boolean; errorMessage?: string }> => {
+    if (!activeHiker) {
+      return { ok: false, errorMessage: 'Akun pendaki aktif tidak ditemukan.' };
+    }
+    const token = await ensureHikerServerToken(activeHiker);
+    if (!token) {
+      return {
+        ok: false,
+        errorMessage: 'Diperlukan sesi login aktif yang terautentikasi server untuk mengubah kata sandi.',
+      };
+    }
+    const res = await updateHikerPasswordOnServer({ token, newPassword });
+    if (!res.ok) return res;
+
+    const updatedProfile: HikerProfile = {
+      ...activeHiker,
+      password_configured: true,
+      updated_at: new Date().toISOString(),
+      sync_status: 'PENDING_SYNC',
+      version: activeHiker.version + 1,
+    };
+    const queueItem = buildProfileSyncQueueItem(
+      updatedProfile,
+      'HIKER_PROFILE',
+      `Updated account password (${activeHiker.hiker_id})`
+    );
+    await saveHikerAccountBundle({ profile: updatedProfile, queueItem });
+    await reloadStore();
+    return { ok: true };
+  };
+
   const handleRevokeDevice = async (deviceId: string) => {
     const target = devices.find((d) => d.id === deviceId);
     if (!target) return;
@@ -582,43 +944,100 @@ export default function App() {
     await reloadStore();
   };
 
+  const handleUpdateTrailStatus = async (params: {
+    mountainId: string;
+    trailId: string;
+    operationalStatus: TrailOperationalStatus;
+    reason: string;
+  }): Promise<{ ok: boolean; errorMessage?: string }> => {
+    if (!officerToken) {
+      return { ok: false, errorMessage: 'Otorisasi petugas diperlukan.' };
+    }
+    const res = await updateTrailStatusOnServer({
+      officerToken,
+      ...params,
+    });
+    if (!res.ok || !res.mountains) {
+      return { ok: false, errorMessage: res.errorMessage };
+    }
+    setMountainCatalog(res.mountains);
+    setCatalogAudits(res.audits ?? []);
+    await saveMountainCatalogCache(res.mountains, res.audits ?? []);
+    return { ok: true };
+  };
+
+  const handleImportMountainCatalog = async (params: {
+    entries: MountainRegistry[];
+    reason: string;
+  }): Promise<{ ok: boolean; errorMessage?: string }> => {
+    if (!officerToken) {
+      return { ok: false, errorMessage: 'Otorisasi petugas diperlukan.' };
+    }
+    const res = await importMountainCatalogOnServer({
+      officerToken,
+      ...params,
+    });
+    if (!res.ok || !res.mountains) {
+      return { ok: false, errorMessage: res.errorMessage };
+    }
+    setMountainCatalog(res.mountains);
+    setCatalogAudits(res.audits ?? []);
+    await saveMountainCatalogCache(res.mountains, res.audits ?? []);
+    return { ok: true };
+  };
+
   const handleSimulateSync = async (): Promise<{
     ok: boolean;
     errorMessage: string | null;
   }> => {
-    const result = await runHybridCloudSync({
-      expeditions,
-      profiles: hikers,
-      hotspots,
-      queue: syncQueue,
-    });
+    if (isSyncingRef.current) {
+      return { ok: false, errorMessage: 'Sinkronisasi sedang berjalan.' };
+    }
+    isSyncingRef.current = true;
+    try {
+      let authToken: string | null =
+        effectiveRole === 'petugas' ? officerToken : hikerToken;
+      if (!authToken && effectiveRole === 'pendaki' && activeHiker) {
+        authToken = await ensureHikerServerToken(activeHiker);
+      }
 
-    const nextSettings: AppSettings = {
-      ...settings,
-      last_sync_at: result.syncedAt ?? settings.last_sync_at,
-    };
+      const result = await runHybridCloudSync({
+        expeditions,
+        profiles: hikers,
+        queue: syncQueue,
+        authToken,
+      });
 
-    await persistSyncResult({
-      expeditions: result.expeditions,
-      profiles: result.profiles,
-      hotspots: result.hotspots,
-      queue: result.queue,
-      logs: result.logs,
-      settings: nextSettings,
-    });
-    await reloadStore();
-    return {
-      ok: result.ok,
-      errorMessage: result.errorMessage,
-    };
+      const nextSettings: AppSettings = {
+        ...settings,
+        last_sync_at: result.syncedAt ?? settings.last_sync_at,
+      };
+
+      await persistSyncResult({
+        expeditions: result.expeditions,
+        profiles: result.profiles,
+        queue: result.queue,
+        logs: result.logs,
+        settings: nextSettings,
+      });
+      await reloadStore();
+      return {
+        ok: result.ok,
+        errorMessage: result.errorMessage,
+      };
+    } finally {
+      isSyncingRef.current = false;
+    }
   };
 
   useEffect(() => {
-    if (!isReady || !offlineState.isOnline) return;
+    if (!isReady || !offlineState.isOnline || !activeSession) return;
+    if (effectiveRole === 'pendaki' && activeHiker?.password_configured && !hikerToken) {
+      return;
+    }
     const hasPending =
       syncQueue.some((q) => q.status === 'PENDING') &&
       (expeditions.some((e) => e.sync_status === 'PENDING_SYNC') ||
-        hotspots.some((h) => h.sync_status === 'PENDING_SYNC') ||
         hikers.some((p) => p.sync_status === 'PENDING_SYNC'));
     if (!hasPending) return;
 
@@ -626,9 +1045,9 @@ export default function App() {
       void handleSimulateSync();
     }, 800);
     return () => window.clearTimeout(timer);
-    // Intentionally trigger when connectivity switches back online
+    // Intentionally trigger when connectivity switches back online or session mounts
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isReady, offlineState.isOnline]);
+  }, [isReady, offlineState.isOnline, activeSession?.session_id]);
 
   const handleSimulateConflict = async () => {
     const target =
@@ -679,20 +1098,63 @@ export default function App() {
 
   const handleResetDemo = async () => {
     await resetToDemoData();
+    setOfficerToken(null);
+    setOfficerSession(null);
+    setHikerToken(null);
     await reloadStore();
     setActivePage('beranda');
   };
 
   const handleClearAll = async () => {
+    await logoutHikerServerSession(hikerToken);
+    await logoutOfficerServerSession(officerToken);
+    setHikerToken(null);
+    setOfficerToken(null);
+    setOfficerSession(null);
     await clearAllLocalData();
     await reloadStore();
     setViewMode('onboarding');
   };
 
-  const handleLogout = async () => {
-    await saveSession(null);
-    setActiveSession(null);
+  const handleDeleteAccount = async () => {
+    if (!activeHiker) return;
+    await deleteHikerAccountOnServer(hikerToken);
+    setHikerToken(null);
+    setOfficerToken(null);
+    setOfficerSession(null);
+    await deleteHikerAccountLocal(activeHiker.id);
+    await saveSettings({ ...settings, active_role: 'pendaki' });
+    await reloadStore();
+    setActivePage('beranda');
     setViewMode('onboarding');
+  };
+
+  const handleLogout = async () => {
+    // Invalidate server session tokens, clear active IndexedDB session, and preserve unsynced local expeditions
+    await logoutHikerServerSession(hikerToken);
+    await logoutOfficerServerSession(officerToken);
+    setHikerToken(null);
+    setOfficerToken(null);
+    setOfficerSession(null);
+    await saveSession(null);
+    const nextSettings: AppSettings = {
+      ...settings,
+      active_role: 'pendaki',
+    };
+    await saveSettings(nextSettings);
+    setSettings(nextSettings);
+    setActiveSession(null);
+    setActivePage('beranda');
+    setViewMode('onboarding');
+  };
+
+  const handleNavigate = (page: AppPage) => {
+    if (page === 'pemeriksaan' && effectiveRole !== 'petugas') {
+      setActivePage('beranda');
+      return;
+    }
+    if (page === 'ekspedisi') setExpeditionSubTab('create');
+    setActivePage(page);
   };
 
   return (
@@ -718,38 +1180,37 @@ export default function App() {
           existingHikers={hikers}
           onBack={() => setViewMode('onboarding')}
           onCompleteOtpAuth={handleCompleteOtpAuth}
-          onCompleteQrDemoAuth={handleCompleteQrDemoAuth}
+          onCompletePasswordAuth={handleCompletePasswordAuth}
         />
-      ) : viewMode === 'onboarding' || !activeHiker ? (
+      ) : viewMode === 'onboarding' || !activeSession || !activeHiker ? (
         <RoleSelector
           offlineState={offlineState}
-          currentRole={settings.active_role}
+          currentRole={effectiveRole}
           hasActiveSession={Boolean(activeSession)}
           activeHikerName={activeHiker?.full_name ?? null}
           activeHikerId={activeHiker?.hiker_id ?? null}
           onChangeLanguage={(lang) => void handleChangeLanguage(lang)}
-          onQuickStartDemo={(r) => void handleQuickStartDemo(r)}
+          onEnterHikerWorkspace={() => void handleEnterHikerWorkspace()}
+          onEnterOfficerWorkspace={handleEnterOfficerWorkspace}
           onOpenAuthScreen={() => setViewMode('auth')}
         />
       ) : (
         <AppShell
-          role={settings.active_role}
+          role={effectiveRole}
           activePage={activePage}
-          onNavigate={(page) => {
-            if (page === 'ekspedisi') setExpeditionSubTab('create');
-            setActivePage(page);
-          }}
+          onNavigate={handleNavigate}
           onSwitchRole={() => setViewMode('onboarding')}
           offlineState={offlineState}
-          activeHikerId={activeHiker.hiker_id}
+          activeHiker={activeHiker}
+          officerSession={officerSession}
         >
-          {activePage === 'beranda' && settings.active_role === 'pendaki' && (
+          {activePage === 'beranda' && effectiveRole === 'pendaki' && (
             <HikerHome
               activeHiker={activeHiker}
               expeditions={expeditions}
               verifications={verifications}
-              hotspots={hotspots}
-              onNavigate={setActivePage}
+              mountainCatalog={mountainCatalog}
+              onNavigate={handleNavigate}
               onOpenExpeditionPhotoStep={(tab) => {
                 setExpeditionSubTab(tab);
                 setActivePage('ekspedisi');
@@ -757,12 +1218,12 @@ export default function App() {
             />
           )}
 
-          {activePage === 'beranda' && settings.active_role === 'petugas' && (
+          {activePage === 'beranda' && effectiveRole === 'petugas' && officerSession && (
             <OfficerHome
               expeditions={expeditions}
-              hotspots={hotspots}
-              settings={settings}
-              onNavigate={setActivePage}
+              mountainCatalog={mountainCatalog}
+              officerSession={officerSession}
+              onNavigate={handleNavigate}
             />
           )}
 
@@ -775,6 +1236,7 @@ export default function App() {
               expectedWaste={expectedWaste}
               descentWaste={descentWaste}
               verifications={verifications}
+              mountainCatalog={mountainCatalog}
               initialSubTab={expeditionSubTab}
               onCreateExpedition={handleCreateExpedition}
               onAddExpeditionPhoto={handleAddExpeditionPhoto}
@@ -784,17 +1246,7 @@ export default function App() {
             />
           )}
 
-          {activePage === 'peta' && (
-            <HotspotMapReportPage
-              activeHiker={activeHiker}
-              expeditions={expeditions}
-              hotspots={hotspots}
-              offlineState={offlineState}
-              onSaveHotspot={handleSaveHotspot}
-            />
-          )}
-
-          {activePage === 'pemeriksaan' && (
+          {activePage === 'pemeriksaan' && effectiveRole === 'petugas' && officerSession && (
             <InspectionsPage
               expeditions={expeditions}
               photos={photos}
@@ -802,21 +1254,21 @@ export default function App() {
               expectedWaste={expectedWaste}
               descentWaste={descentWaste}
               verifications={verifications}
-              hotspots={hotspots}
-              settings={settings}
+              mountainCatalog={mountainCatalog}
+              officerSession={officerSession}
               onIssueCheckinStamp={handleIssueCheckinStamp}
               onFinalizeDescent={handleFinalizeDescent}
-              onUpdateHotspot={handleSaveHotspot}
+              onReviseDescent={handleReviseDescent}
             />
           )}
 
           {activePage === 'riwayat' && (
             <HistoryPage
-              role={settings.active_role}
+              role={effectiveRole}
               activeHiker={activeHiker}
               expeditions={expeditions}
               verifications={verifications}
-              hotspots={hotspots}
+              mountainCatalog={mountainCatalog}
               onDeleteExpedition={handleDeleteExpedition}
             />
           )}
@@ -827,26 +1279,39 @@ export default function App() {
               phones={phones}
               devices={devices}
               pointLedger={pointLedger}
-              hotspots={hotspots}
+              mountainCatalog={mountainCatalog}
               onUpdateFullName={handleUpdateFullName}
               onUpdatePhone={handleUpdatePhone}
               onRevokeDevice={handleRevokeDevice}
-              onNavigate={setActivePage}
+              onNavigate={handleNavigate}
             />
           )}
 
           {activePage === 'pengaturan' && (
             <SettingsPage
+              role={effectiveRole}
+              activeHiker={activeHiker}
+              phones={phones}
               settings={settings}
+              officerSession={officerSession}
               expeditions={expeditions}
               syncQueue={syncQueue}
               syncLogs={syncLogs}
+              mountainCatalog={mountainCatalog}
+              catalogAudits={catalogAudits}
               offlineState={offlineState}
               onChangeLanguage={(lang) => void handleChangeLanguage(lang)}
+              onUpdateFullName={handleUpdateFullName}
+              onUpdatePhone={handleUpdatePhone}
+              onUpdateAvatar={handleUpdateAvatar}
+              onUpdatePassword={handleUpdatePassword}
+              onUpdateTrailStatus={handleUpdateTrailStatus}
+              onImportMountainCatalog={handleImportMountainCatalog}
               onSimulateSync={handleSimulateSync}
               onSimulateConflict={handleSimulateConflict}
               onResetDemo={handleResetDemo}
               onClearAll={handleClearAll}
+              onDeleteAccount={handleDeleteAccount}
               onLogout={handleLogout}
             />
           )}

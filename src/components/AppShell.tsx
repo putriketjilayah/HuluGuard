@@ -3,7 +3,6 @@ import {
   ClipboardCheck,
   Compass,
   History,
-  MapPin,
   Mountain,
   PlusSquare,
   Settings,
@@ -12,7 +11,7 @@ import {
 } from 'lucide-react';
 import type { OfflineAppState } from '../hooks/useOfflineStatus';
 import { useI18n } from '../i18n/I18nContext';
-import type { AppPage, UserRole } from '../types/huluguard';
+import type { AppPage, HikerProfile, OfficerSession, UserRole } from '../types/huluguard';
 
 interface AppShellProps {
   role: UserRole;
@@ -20,7 +19,8 @@ interface AppShellProps {
   onNavigate: (page: AppPage) => void;
   onSwitchRole: () => void;
   offlineState: OfflineAppState;
-  activeHikerId: string | null;
+  activeHiker: HikerProfile | null;
+  officerSession: OfficerSession | null;
   children: React.ReactNode;
 }
 
@@ -33,7 +33,6 @@ interface NavItem {
 const HIKER_NAV: NavItem[] = [
   { id: 'beranda', labelKey: 'nav.home', icon: Compass },
   { id: 'ekspedisi', labelKey: 'nav.expeditions', icon: PlusSquare },
-  { id: 'peta', labelKey: 'nav.map', icon: MapPin },
   { id: 'riwayat', labelKey: 'nav.history', icon: History },
   { id: 'profil', labelKey: 'nav.profile', icon: UserCircle2 },
 ];
@@ -41,7 +40,6 @@ const HIKER_NAV: NavItem[] = [
 const OFFICER_NAV: NavItem[] = [
   { id: 'beranda', labelKey: 'nav.home', icon: Compass },
   { id: 'pemeriksaan', labelKey: 'nav.inspections', icon: ClipboardCheck },
-  { id: 'peta', labelKey: 'nav.map', icon: MapPin },
   { id: 'riwayat', labelKey: 'nav.history', icon: History },
   { id: 'pengaturan', labelKey: 'nav.settings', icon: Settings },
 ];
@@ -52,19 +50,20 @@ export const AppShell: React.FC<AppShellProps> = ({
   onNavigate,
   onSwitchRole,
   offlineState,
-  activeHikerId,
+  activeHiker,
+  officerSession,
   children,
 }) => {
   const { t } = useI18n();
-  const navItems = role === 'pendaki' ? HIKER_NAV : OFFICER_NAV;
-  const roleLabel = role === 'pendaki' ? t('nav.hiker') : t('nav.officer');
+  const isAuthorizedOfficer = role === 'petugas' && Boolean(officerSession);
+  const navItems = isAuthorizedOfficer ? OFFICER_NAV : HIKER_NAV;
+  const roleLabel = isAuthorizedOfficer ? t('nav.officer') : t('nav.hiker');
 
   return (
     <div className="min-h-dvh bg-[#F7F5ED] text-[#263F35] flex flex-col">
-      {/* Zone 1–3 Desktop & Mobile Compact Top Bar (<= 64px) */}
+      {/* Compact Top Bar */}
       <header className="sticky top-0 z-30 h-[52px] md:h-16 border-b border-[#263F35]/10 bg-[#F7F5ED]/95 backdrop-blur-sm">
         <div className="mx-auto flex h-full max-w-6xl items-center justify-between gap-4 md:gap-8 px-4 sm:px-6">
-          {/* Zone 1: Brand Wordmark */}
           <button
             type="button"
             onClick={() => onNavigate('beranda')}
@@ -73,7 +72,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             {t('app.name')}
           </button>
 
-          {/* Zone 2: Desktop Single-Line Navigation */}
+          {/* Desktop Single-Line Navigation */}
           <nav
             aria-label={t('nav.home')}
             className="hidden md:flex items-center gap-6 text-sm font-medium"
@@ -81,7 +80,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             {navItems.map((item) => {
               const isActive =
                 activePage === item.id ||
-                (role === 'pendaki' && item.id === 'profil' && activePage === 'pengaturan');
+                (!isAuthorizedOfficer && item.id === 'profil' && activePage === 'pengaturan');
               return (
                 <button
                   key={item.id}
@@ -100,15 +99,32 @@ export const AppShell: React.FC<AppShellProps> = ({
             })}
           </nav>
 
-          {/* Zone 3: Single Primary Action (Role Switcher) */}
-          <div className="flex items-center shrink-0">
+          {/* Role Indicator & Switch / Session Action */}
+          <div className="flex items-center gap-2 shrink-0">
+            {!isAuthorizedOfficer && (
+              <button
+                type="button"
+                aria-label={t('nav.settings')}
+                onClick={() => onNavigate('pengaturan')}
+                className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#263F35]/15 bg-[#EAE9DD]/60 text-[#263F35] hover:bg-[#EAE9DD]"
+              >
+                <Settings className="h-4 w-4" aria-hidden="true" />
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onSwitchRole}
-              className="inline-flex min-h-[40px] md:min-h-[44px] items-center gap-2 rounded-xl border border-[#263F35]/20 bg-[#EAE9DD]/75 px-3.5 py-1.5 text-xs sm:text-sm font-medium text-[#263F35] transition-colors hover:bg-[#EAE9DD] whitespace-nowrap shrink-0"
+              className="inline-flex min-h-[40px] md:min-h-[44px] items-center gap-2 rounded-xl border border-[#263F35]/20 bg-[#EAE9DD]/75 px-3 py-1.5 text-xs sm:text-sm font-medium text-[#263F35] transition-colors hover:bg-[#EAE9DD] whitespace-nowrap shrink-0"
             >
-              {role === 'petugas' ? (
+              {isAuthorizedOfficer ? (
                 <ShieldCheck className="h-4 w-4 text-[#263F35]" aria-hidden="true" />
+              ) : activeHiker?.avatar_data_url ? (
+                <img
+                  src={activeHiker.avatar_data_url}
+                  alt={activeHiker.full_name}
+                  className="h-5 w-5 rounded-full object-cover border border-[#263F35]/20"
+                />
               ) : (
                 <Mountain className="h-4 w-4 text-[#263F35]" aria-hidden="true" />
               )}
@@ -120,7 +136,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         </div>
       </header>
 
-      {/* Quiet non-sticky connectivity, demo indicator, & identity strip */}
+      {/* Quiet status & identity strip */}
       <div className="border-b border-[#263F35]/8 bg-[#EAE9DD]/45">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-2 text-xs text-[#3E5246]">
           <div className="flex flex-wrap items-center gap-2">
@@ -143,10 +159,16 @@ export const AppShell: React.FC<AppShellProps> = ({
             )}
           </div>
           <div className="flex items-center gap-3 text-[#607565]">
-            {role === 'pendaki' && activeHikerId && (
+            {isAuthorizedOfficer && officerSession ? (
               <span className="font-mono font-semibold text-[#263F35]">
-                {activeHikerId}
+                {officerSession.officer_id} · {officerSession.post_name}
               </span>
+            ) : (
+              activeHiker && (
+                <span className="font-mono font-semibold text-[#263F35]">
+                  {activeHiker.hiker_id}
+                </span>
+              )
             )}
             <span className="hidden sm:inline">{t('app.tagline')}</span>
           </div>
@@ -158,17 +180,17 @@ export const AppShell: React.FC<AppShellProps> = ({
         {children}
       </main>
 
-      {/* Mobile Bottom Tab Bar (64px height; 52 + 64 = 116px / 844px = 13.7% <= 15% cap) */}
+      {/* Mobile Bottom Tab Bar (4 columns cleanly spaced) */}
       <nav
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 pb-safe border-t border-[#263F35]/12 bg-[#F7F5ED]/95 backdrop-blur-md"
       >
-        <div className="grid h-full grid-cols-5 items-center">
+        <div className="grid h-full grid-cols-4 items-center">
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive =
               activePage === item.id ||
-              (role === 'pendaki' && item.id === 'profil' && activePage === 'pengaturan');
+              (!isAuthorizedOfficer && item.id === 'profil' && activePage === 'pengaturan');
             return (
               <button
                 key={item.id}

@@ -6,6 +6,7 @@ import type {
   ExpeditionRecord,
 } from '../types/huluguard';
 import {
+  applyOfficerDescentRevision,
   applyOfficerDescentVerification,
   buildDescentComparisonRows,
   classifyDescentOutcome,
@@ -71,7 +72,7 @@ const REPORTED_MATCH: DescentWasteItem[] = [
   },
 ];
 
-test('buildDescentComparisonRows & classifyDescentOutcome detect MATCH, REVIEW, and PLUS_ONE', () => {
+test('buildDescentComparisonRows & classifyDescentOutcome detect MATCH, REVIEW (-5/item), and PLUS_ONE', () => {
   const matchRows = buildDescentComparisonRows({
     expectedWaste: EXPECTED,
     reportedDescent: REPORTED_MATCH,
@@ -82,7 +83,7 @@ test('buildDescentComparisonRows & classifyDescentOutcome detect MATCH, REVIEW, 
   assert.equal(matchSummary.shortfallCount, 0);
   assert.equal(matchSummary.extraCount, 0);
 
-  // Officer finds 1 missing metal_can -> REVIEW (0 pts)
+  // Officer finds 1 missing metal_can -> REVIEW (-5 pts)
   const reviewRows = buildDescentComparisonRows({
     expectedWaste: EXPECTED,
     reportedDescent: REPORTED_MATCH,
@@ -90,7 +91,7 @@ test('buildDescentComparisonRows & classifyDescentOutcome detect MATCH, REVIEW, 
   });
   const reviewSummary = classifyDescentOutcome(reviewRows);
   assert.equal(reviewSummary.suggestedStatus, 'REVIEW');
-  assert.equal(reviewSummary.suggestedPoints, 0);
+  assert.equal(reviewSummary.suggestedPoints, -5);
   assert.equal(reviewSummary.shortfallCount, 1);
   assert.equal(reviewSummary.correctedClassesCount, 1);
 
@@ -106,10 +107,17 @@ test('buildDescentComparisonRows & classifyDescentOutcome detect MATCH, REVIEW, 
   assert.equal(plusSummary.extraCount, 2);
 });
 
-test('applyOfficerDescentVerification enforces check-in & note rules and issues individual points ledger', () => {
+test('Negative points penalty caps cleanly at -50', () => {
+  assert.equal(computePointsForStatus('REVIEW', 0), 0);
+  assert.equal(computePointsForStatus('REVIEW', 1), -5);
+  assert.equal(computePointsForStatus('REVIEW', 3), -15);
+  assert.equal(computePointsForStatus('REVIEW', 10), -50);
+  assert.equal(computePointsForStatus('REVIEW', 25), -50);
+});
+
+test('applyOfficerDescentVerification & applyOfficerDescentRevision enforce rules and preserve audit trail', () => {
   assert.equal(computePointsForStatus('MATCH'), 10);
   assert.equal(computePointsForStatus('PLUS_ONE'), 15);
-  assert.equal(computePointsForStatus('REVIEW'), 0);
 
   const notCheckedIn = applyOfficerDescentVerification({
     expedition: { ...BASE_EXPEDITION, checkin_status: 'AWAITING_CHECKIN' },
@@ -128,7 +136,6 @@ test('applyOfficerDescentVerification enforces check-in & note rules and issues 
     assert.equal(notCheckedIn.errorCode, 'CHECKIN_NOT_VERIFIED');
   }
 
-  // Overriding MATCH to REVIEW without a note must fail
   const missingReviewNote = applyOfficerDescentVerification({
     expedition: BASE_EXPEDITION,
     expectedWaste: EXPECTED,
@@ -146,33 +153,74 @@ test('applyOfficerDescentVerification enforces check-in & note rules and issues 
     assert.equal(missingReviewNote.errorCode, 'NOTE_REQUIRED_FOR_REVIEW_OR_OVERRIDE');
   }
 
-  // Finalizing PLUS_ONE awards 15 individual points and records DESCENT stamp + ledger + queue
-  const finalized = applyOfficerDescentVerification({
+  // Initial finalize: REVIEW with 1 missing metal_can -> -5 points
+  const initialReview = applyOfficerDescentVerification({
     expedition: BASE_EXPEDITION,
     expectedWaste: EXPECTED,
     reportedDescent: REPORTED_MATCH,
-    officerCounts: { plastic_bottle: 1 },
-    finalDecision: 'PLUS_ONE',
+    officerCounts: { metal_can: 0 },
+    finalDecision: 'REVIEW',
     officerId: 'PTG-04',
     officerName: 'Surya Handoko',
     postName: 'Pos Cibodas',
-    verificationNote: 'Membawa 1 botol plastik tambahan dari jalur.',
+    verificationNote: 'Kaleng logam belum ditemukan di tas turun.',
     qrPayloadDigest: 'HG-1234-ABCD',
-    nowIso: '2026-12-08T09:15:00.000Z',
+    nowIso: '2026-12-08T09:00:00.000Z',
   });
 
-  assert.equal(finalized.ok, true);
-  if (finalized.ok) {
-    assert.equal(finalized.expedition.descent_status, 'VERIFIED_DESCENT');
-    assert.equal(finalized.expedition.verification_status, 'PLUS_ONE');
-    assert.equal(finalized.expedition.points_earned, 15);
-    assert.equal(finalized.expedition.version, 3);
-    assert.equal(finalized.verification.verification_stage, 'DESCENT');
-    assert.equal(finalized.verification.points_awarded, 15);
-    assert.equal(finalized.ledgerEntry.hiker_uuid, BASE_EXPEDITION.hiker_uuid);
-    assert.equal(finalized.ledgerEntry.hiker_id, 'HK-7K2M9P');
-    assert.equal(finalized.ledgerEntry.points_delta, 15);
-    assert.equal(finalized.queueItem.record_type, 'DESCENT_VERIFICATION');
-    assert.equal(finalized.descentItems.some((d) => d.class_name === 'plastic_bottle' && d.manual_correction), true);
+  assert.equal(initialReview.ok, true);
+  if (!initialReview.ok) return;
+  assert.equal(initialReview.expedition.points_earned, -5);
+  assert.equal(initialReview.expedition.verification_status, 'REVIEW');
+  assert.equal(initialReview.ledgerEntry.points_delta, -5);
+
+  // Attempting revision without reason must fail
+  const missingRevisionReason = applyOfficerDescentRevision({
+    expedition: initialReview.expedition,
+    existingVerification: initialReview.verification,
+    expectedWaste: EXPECTED,
+    reportedDescent: REPORTED_MATCH,
+    officerCounts: { metal_can: 1 },
+    finalDecision: 'MATCH',
+    officerId: 'PTG-04',
+    officerName: 'Surya Handoko',
+    postName: 'Pos Cibodas',
+    revisionReason: '  ',
+    qrPayloadDigest: 'HG-1234-ABCD',
+  });
+  assert.equal(missingRevisionReason.ok, false);
+  if (!missingRevisionReason.ok) {
+    assert.equal(missingRevisionReason.errorCode, 'REVISION_REASON_REQUIRED');
+  }
+
+  // Valid officer revision to MATCH (10 pts) appends immutable audit trail
+  const revised = applyOfficerDescentRevision({
+    expedition: initialReview.expedition,
+    existingVerification: initialReview.verification,
+    expectedWaste: EXPECTED,
+    reportedDescent: REPORTED_MATCH,
+    officerCounts: { metal_can: 1, plastic_packaging: 3 },
+    finalDecision: 'MATCH',
+    officerId: 'PTG-04',
+    officerName: 'Surya Handoko',
+    postName: 'Pos Cibodas',
+    revisionReason: 'Kaleng ditemukan terselip di kantong samping setelah pengecekan ulang.',
+    qrPayloadDigest: 'HG-1234-ABCD',
+    nowIso: '2026-12-08T09:20:00.000Z',
+  });
+  assert.equal(revised.ok, true);
+  if (revised.ok) {
+    assert.equal(revised.expedition.verification_status, 'MATCH');
+    assert.equal(revised.expedition.points_earned, 10);
+    assert.equal(revised.expedition.version, initialReview.expedition.version + 1);
+    assert.equal(revised.verification.points_awarded, 10);
+    assert.equal(revised.verification.revision_history?.length, 1);
+    const entry = revised.verification.revision_history![0];
+    assert.equal(entry.revision_number, 1);
+    assert.equal(entry.before_status, 'REVIEW');
+    assert.equal(entry.before_points, -5);
+    assert.equal(entry.after_status, 'MATCH');
+    assert.equal(entry.after_points, 10);
+    assert.equal(revised.queueItem.record_type, 'DESCENT_REVISION');
   }
 });

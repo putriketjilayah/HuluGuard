@@ -1,6 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Camera, CheckCircle2, Footprints, Mountain, PlusCircle, QrCode } from 'lucide-react';
-import { MOUNTAIN_REGISTRY, getMountainName, getTrailName } from '../constants/mountains';
+import {
+  AlertTriangle,
+  Camera,
+  CheckCircle2,
+  ExternalLink,
+  Footprints,
+  Mountain,
+  PlusCircle,
+  QrCode,
+  Search,
+  ShieldAlert,
+} from 'lucide-react';
+import { getMountainName, getTrailName } from '../constants/mountains';
 import { useI18n } from '../i18n/I18nContext';
 import { detectPhotoItemsLocal } from '../services/cvDetectionService';
 import type {
@@ -10,12 +21,19 @@ import type {
   ExpeditionPhoto,
   ExpeditionRecord,
   HikerProfile,
+  MountainRegistry,
   PhotoStage,
   VerificationRecord,
   WasteClassId,
 } from '../types/huluguard';
 import { generateUuid } from '../utils/hikerDomain';
 import { compressImageFile, createDemoStagePhoto } from '../utils/imageCapture';
+import {
+  filterMountainsByProvinceAndQuery,
+  getCatalogProvinces,
+  getTrailsForMountain,
+  isTrailBlockedStatus,
+} from '../utils/mountainCatalogDomain';
 import {
   adjustCheckinItemQuantity,
   adjustDescentItemQuantity,
@@ -40,6 +58,7 @@ interface ExpeditionsPageProps {
   expectedWaste: ExpectedWasteItem[];
   descentWaste: DescentWasteItem[];
   verifications: VerificationRecord[];
+  mountainCatalog: MountainRegistry[];
   initialSubTab?: ExpeditionSubTab;
   onCreateExpedition: (expedition: ExpeditionRecord) => Promise<void>;
   onAddExpeditionPhoto: (photo: ExpeditionPhoto) => Promise<void>;
@@ -55,6 +74,18 @@ interface ExpeditionsPageProps {
   }) => Promise<void>;
 }
 
+function getSafeHttpUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
   activeHiker,
   expeditions,
@@ -63,6 +94,7 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
   expectedWaste,
   descentWaste,
   verifications,
+  mountainCatalog,
   initialSubTab = 'create',
   onCreateExpedition,
   onAddExpeditionPhoto,
@@ -70,7 +102,7 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
   onConfirmLogistics,
   onConfirmDescent,
 }) => {
-  const { t, formatDate } = useI18n();
+  const { t, formatDate, formatNumber } = useI18n();
   const todayIso = new Date().toISOString().split('T')[0];
 
   const hikerExpeditions = useMemo(
@@ -101,13 +133,60 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
     [hikerExpeditions, selectedExpeditionId]
   );
 
-  // Create Expedition form state
-  const [mountainId, setMountainId] = useState(MOUNTAIN_REGISTRY[0].id);
-  const selectedMountain = useMemo(
-    () => MOUNTAIN_REGISTRY.find((m) => m.id === mountainId) ?? MOUNTAIN_REGISTRY[0],
-    [mountainId]
+  // Cascading National Mountain & Official Trail Selectors
+  const provinces = useMemo(() => getCatalogProvinces(mountainCatalog), [mountainCatalog]);
+  const [provinceFilter, setProvinceFilter] = useState<string>('ALL');
+  const [mountainQuery, setMountainQuery] = useState<string>('');
+
+  const filteredMountains = useMemo(
+    () =>
+      filterMountainsByProvinceAndQuery({
+        catalog: mountainCatalog,
+        province: provinceFilter,
+        query: mountainQuery,
+      }),
+    [mountainCatalog, provinceFilter, mountainQuery]
   );
-  const [trailId, setTrailId] = useState(MOUNTAIN_REGISTRY[0].trails[0].id);
+
+  const [mountainId, setMountainId] = useState(mountainCatalog[0]?.id ?? '');
+  const selectedMountain = useMemo(
+    () =>
+      filteredMountains.find((m) => m.id === mountainId) ??
+      filteredMountains[0] ??
+      undefined,
+    [filteredMountains, mountainId]
+  );
+
+  const availableTrails = useMemo(
+    () => (selectedMountain ? getTrailsForMountain(selectedMountain.id, mountainCatalog) : []),
+    [selectedMountain, mountainCatalog]
+  );
+
+  const [trailId, setTrailId] = useState(mountainCatalog[0]?.trails[0]?.id ?? '');
+
+  // Keep mountainId & trailId valid when cascading filter changes
+  useEffect(() => {
+    if (selectedMountain && selectedMountain.id !== mountainId) {
+      setMountainId(selectedMountain.id);
+    }
+  }, [selectedMountain, mountainId]);
+
+  useEffect(() => {
+    if (availableTrails.length > 0 && !availableTrails.some((tr) => tr.id === trailId)) {
+      setTrailId(availableTrails[0].id);
+    }
+  }, [availableTrails, trailId]);
+
+  const selectedTrail = useMemo(
+    () => availableTrails.find((tr) => tr.id === trailId) ?? availableTrails[0],
+    [availableTrails, trailId]
+  );
+
+  const trailCheck = useMemo(
+    () => isTrailBlockedStatus(selectedMountain, selectedTrail),
+    [selectedMountain, selectedTrail]
+  );
+
   const [expeditionDate, setExpeditionDate] = useState(todayIso);
   const [personalNotes, setPersonalNotes] = useState('');
   const [consentAccepted, setConsentAccepted] = useState(false);
@@ -120,6 +199,8 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
   const [draftDescent, setDraftDescent] = useState<DescentWasteItem[]>([]);
   const [logisticsConfirmedNotice, setLogisticsConfirmedNotice] = useState(false);
   const [descentConfirmedNotice, setDescentConfirmedNotice] = useState(false);
+  const [savingLogistics, setSavingLogistics] = useState(false);
+  const [savingDescent, setSavingDescent] = useState(false);
   const hydratedExpeditionIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -133,10 +214,10 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
       hydratedExpeditionIdRef.current = activeExpedition.id;
       setDraftCheckin(checkinItems.filter((c) => c.expedition_id === activeExpedition.id));
       setDraftDescent(descentWaste.filter((d) => d.expedition_id === activeExpedition.id));
-      setLogisticsConfirmedNotice(false);
-      setDescentConfirmedNotice(false);
+      setLogisticsConfirmedNotice(Boolean(activeExpedition.logistics_confirmed_at));
+      setDescentConfirmedNotice(Boolean(activeExpedition.descent_reported_at));
     }
-  }, [activeExpedition?.id, checkinItems, descentWaste]);
+  }, [activeExpedition, checkinItems, descentWaste]);
 
   const stagePhotos = useMemo(() => {
     if (!activeExpedition) return [];
@@ -155,9 +236,9 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
 
   const handleChangeMountain = (nextMountainId: string) => {
     setMountainId(nextMountainId);
-    const nextMountain = MOUNTAIN_REGISTRY.find((m) => m.id === nextMountainId);
-    if (nextMountain && nextMountain.trails[0]) {
-      setTrailId(nextMountain.trails[0].id);
+    const nextTrails = getTrailsForMountain(nextMountainId, mountainCatalog);
+    if (nextTrails[0]) {
+      setTrailId(nextTrails[0].id);
     }
   };
 
@@ -165,6 +246,16 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
     e.preventDefault();
     setFormError(null);
     setCreatedId(null);
+
+    if (!selectedMountain || !selectedTrail) {
+      setFormError(t('expeditions.noMountainMatch'));
+      return;
+    }
+
+    if (trailCheck.blocked) {
+      setFormError(t('expeditions.errorTrailBlocked'));
+      return;
+    }
 
     if (!expeditionDate.trim()) {
       setFormError(t('expeditions.errorDateRequired'));
@@ -182,8 +273,8 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
       hiker_uuid: activeHiker.id,
       hiker_id: activeHiker.hiker_id,
       hiker_name: activeHiker.full_name,
-      mountain_id: mountainId,
-      trail_id: trailId,
+      mountain_id: selectedMountain.id,
+      trail_id: selectedTrail.id,
       expedition_date: expeditionDate,
       checkin_status: 'AWAITING_CHECKIN',
       descent_status: 'NOT_STARTED',
@@ -243,6 +334,7 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
         stage,
         variantSeed: stagePhotos.length + i,
         dataUrl: compressed.dataUrl,
+        isDemoSample: false,
       });
       const photo: ExpeditionPhoto = {
         id: generateUuid(),
@@ -255,6 +347,7 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
         size_bytes: compressed.sizeBytes,
         detections: detResult.detections,
         detection_mode: detResult.mode,
+        detection_message: detResult.statusMessage,
         captured_at: new Date().toISOString(),
       };
       await onAddExpeditionPhoto(photo);
@@ -283,6 +376,7 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
       size_bytes: generated.sizeBytes,
       detections: detResult.detections,
       detection_mode: detResult.mode,
+      detection_message: detResult.statusMessage,
       captured_at: new Date().toISOString(),
     };
     await onAddExpeditionPhoto(photo);
@@ -297,23 +391,39 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
 
   const handleConfirmLogisticsList = async () => {
     if (!activeExpedition) return;
-    const derived = deriveExpectedWasteFromCheckin(activeExpedition.id, draftCheckin);
-    await onConfirmLogistics({
-      expedition: activeExpedition,
-      items: draftCheckin,
-      expected: derived,
-    });
-    setLogisticsConfirmedNotice(true);
+    setSavingLogistics(true);
+    try {
+      const derived = deriveExpectedWasteFromCheckin(activeExpedition.id, draftCheckin);
+      await onConfirmLogistics({
+        expedition: activeExpedition,
+        items: draftCheckin,
+        expected: derived,
+      });
+      setLogisticsConfirmedNotice(true);
+    } finally {
+      setSavingLogistics(false);
+    }
   };
 
   const handleConfirmDescentList = async () => {
     if (!activeExpedition) return;
-    await onConfirmDescent({
-      expedition: activeExpedition,
-      items: draftDescent,
-    });
-    setDescentConfirmedNotice(true);
+    setSavingDescent(true);
+    try {
+      await onConfirmDescent({
+        expedition: activeExpedition,
+        items: draftDescent,
+      });
+      setDescentConfirmedNotice(true);
+    } finally {
+      setSavingDescent(false);
+    }
   };
+
+  const safeSourceUrl = selectedTrail?.source_url
+    ? getSafeHttpUrl(selectedTrail.source_url)
+    : selectedMountain?.source_url
+    ? getSafeHttpUrl(selectedMountain.source_url)
+    : null;
 
   return (
     <div className="space-y-6">
@@ -431,25 +541,82 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
             )}
 
             <form onSubmit={(e) => void handleSubmitExpedition(e)} className="space-y-4">
+              {/* Cascading National Filters: Province + Mountain Search */}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="exp-province-filter"
+                    className="block text-sm font-medium text-[#263F35]"
+                  >
+                    {t('expeditions.provinceFilterLabel')}
+                  </label>
+                  <select
+                    id="exp-province-filter"
+                    data-testid="province-filter-select"
+                    value={provinceFilter}
+                    onChange={(e) => setProvinceFilter(e.target.value)}
+                    className="mt-1.5 w-full min-h-[44px] rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none"
+                  >
+                    <option value="ALL">{t('expeditions.allProvincesOption')}</option>
+                    {provinces.map((prov) => (
+                      <option key={prov} value={prov}>
+                        {prov}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="exp-mountain-search"
+                    className="block text-sm font-medium text-[#263F35]"
+                  >
+                    {t('expeditions.mountainSearchLabel')}
+                  </label>
+                  <div className="relative mt-1.5">
+                    <Search
+                      className="h-4 w-4 text-[#607565] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="exp-mountain-search"
+                      data-testid="mountain-search-input"
+                      type="search"
+                      value={mountainQuery}
+                      onChange={(e) => setMountainQuery(e.target.value)}
+                      placeholder={t('expeditions.mountainSearchPlaceholder')}
+                      className="w-full min-h-[44px] rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] pl-9 pr-3 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Mountain & Official Trail Selectors */}
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
                   <label
                     htmlFor="exp-mountain-select"
                     className="block text-sm font-medium text-[#263F35]"
                   >
-                    {t('expeditions.mountainLabel')}
+                    {t('expeditions.mountainLabel')} ({filteredMountains.length})
                   </label>
                   <select
                     id="exp-mountain-select"
-                    value={mountainId}
+                    value={selectedMountain?.id ?? ''}
+                    disabled={filteredMountains.length === 0}
                     onChange={(e) => handleChangeMountain(e.target.value)}
-                    className="mt-1.5 w-full min-h-[44px] rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none"
+                    className="mt-1.5 w-full min-h-[44px] rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none disabled:opacity-50"
                   >
-                    {MOUNTAIN_REGISTRY.map((mountain) => (
-                      <option key={mountain.id} value={mountain.id}>
-                        {mountain.mountain_name} ({mountain.province})
-                      </option>
-                    ))}
+                    {filteredMountains.length === 0 ? (
+                      <option value="">{t('expeditions.noMountainMatch')}</option>
+                    ) : (
+                      filteredMountains.map((mountain) => (
+                        <option key={mountain.id} value={mountain.id}>
+                          {mountain.mountain_name} ({mountain.province} ·{' '}
+                          {formatNumber(mountain.elevation_masl)} mdpl)
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
 
@@ -462,18 +629,106 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
                   </label>
                   <select
                     id="exp-trail-select"
-                    value={trailId}
+                    value={selectedTrail?.id ?? ''}
+                    disabled={availableTrails.length === 0}
                     onChange={(e) => setTrailId(e.target.value)}
-                    className="mt-1.5 w-full min-h-[44px] rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none"
+                    className="mt-1.5 w-full min-h-[44px] rounded-xl border border-[#263F35]/20 bg-[#F7F5ED] px-3 py-2 text-sm text-[#263F35] focus:border-[#263F35] focus:outline-none disabled:opacity-50"
                   >
-                    {selectedMountain.trails.map((trail) => (
+                    {availableTrails.map((trail) => (
                       <option key={trail.id} value={trail.id}>
-                        {trail.trail_name} — {trail.post_name}
+                        {trail.trail_name} — {trail.basecamp_name}
+                        {trail.operational_status !== 'OPEN'
+                          ? ` [${t(`expeditions.trailStatus.${trail.operational_status}`)}]`
+                          : ''}
                       </option>
                     ))}
                   </select>
                 </div>
               </div>
+
+              {/* Official Mountain & Trail Metadata Card */}
+              {selectedMountain && selectedTrail && (
+                <div
+                  data-testid="trail-metadata-card"
+                  className="rounded-xl border border-[#263F35]/15 bg-[#EAE9DD]/50 p-4 space-y-2.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-[#263F35]">
+                      {selectedMountain.mountain_name} · {selectedMountain.island} (
+                      {selectedMountain.regency}, {selectedMountain.province})
+                    </div>
+                    <span
+                      data-testid="trail-operational-status-badge"
+                      className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                        selectedTrail.operational_status === 'OPEN'
+                          ? 'border-[#263F35]/25 bg-[#F7F5ED] text-[#263F35]'
+                          : selectedTrail.operational_status === 'UNKNOWN'
+                          ? 'border-[#8C623D]/40 bg-[#F7F5ED] text-[#8C623D]'
+                          : 'border-[#8C3B2B]/40 bg-[#F4E6E2] text-[#8C3B2B]'
+                      }`}
+                    >
+                      {t(`expeditions.trailStatus.${selectedTrail.operational_status}`)}
+                    </span>
+                  </div>
+
+                  <div className="grid gap-2 sm:grid-cols-2 text-[#3E5246]">
+                    <div>
+                      <span className="text-[#607565]">{t('expeditions.authorityLabel')}: </span>
+                      <span className="font-medium text-[#263F35]">
+                        {selectedTrail.managing_authority || selectedMountain.managing_authority}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[#607565]">{t('expeditions.elevationLabel')}: </span>
+                      <span className="font-mono font-medium text-[#263F35]">
+                        {formatNumber(selectedMountain.elevation_masl)} mdpl
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[#607565]">{t('expeditions.basecampLabel')}: </span>
+                      <span className="font-medium text-[#263F35]">
+                        {selectedTrail.basecamp_name} ({selectedTrail.starting_location})
+                      </span>
+                    </div>
+                    {safeSourceUrl && (
+                      <div>
+                        <span className="text-[#607565]">{t('expeditions.sourceLabel')}: </span>
+                        <a
+                          href={safeSourceUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-medium text-[#263F35] underline underline-offset-2"
+                        >
+                          <span>{new URL(safeSourceUrl).hostname}</span>
+                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Trail Blocked (CLOSED / TEMPORARILY_CLOSED) or Unverified Warning */}
+              {trailCheck.blocked && (
+                <div
+                  role="alert"
+                  data-testid="trail-blocked-alert"
+                  className="rounded-xl border border-[#8C3B2B]/40 bg-[#F4E6E2] p-3.5 flex items-start gap-2.5 text-xs font-medium text-[#8C3B2B]"
+                >
+                  <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{t('expeditions.trailBlockedAlert')}</span>
+                </div>
+              )}
+
+              {!trailCheck.blocked && trailCheck.isUnknownWarning && (
+                <div
+                  data-testid="trail-unknown-warning"
+                  className="rounded-xl border border-[#B78D68]/40 bg-[#EAE9DD]/75 p-3.5 flex items-start gap-2.5 text-xs text-[#8C623D]"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{t('expeditions.trailUnverifiedWarning')}</span>
+                </div>
+              )}
 
               <div>
                 <label
@@ -532,7 +787,7 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
 
               <button
                 type="submit"
-                disabled={saving}
+                disabled={saving || trailCheck.blocked || !selectedMountain || !selectedTrail}
                 className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl bg-[#263F35] px-5 py-2.5 text-sm font-medium text-[#F7F5ED] transition-colors hover:bg-[#1E332B] disabled:opacity-50"
               >
                 <PlusCircle className="h-4 w-4" aria-hidden="true" />
@@ -558,14 +813,14 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 text-sm font-semibold text-[#263F35]">
                         <Mountain className="h-3.5 w-3.5 text-[#607565]" aria-hidden="true" />
-                        <span>{getMountainName(exp.mountain_id)}</span>
+                        <span>{getMountainName(exp.mountain_id, mountainCatalog)}</span>
                       </div>
                       <span className="text-[11px] font-mono text-[#607565]">
                         {formatDate(exp.expedition_date)}
                       </span>
                     </div>
                     <div className="text-xs text-[#3E5246]">
-                      {getTrailName(exp.mountain_id, exp.trail_id)} ·{' '}
+                      {getTrailName(exp.mountain_id, exp.trail_id, mountainCatalog)} ·{' '}
                       {t(`statuses.checkin.${exp.checkin_status}`)}
                     </div>
                     <div className="flex flex-wrap gap-2 pt-0.5">
@@ -640,7 +895,9 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
                 >
                   {hikerExpeditions.map((exp) => (
                     <option key={exp.id} value={exp.id}>
-                      {getMountainName(exp.mountain_id)} · {getTrailName(exp.mountain_id, exp.trail_id)} ({formatDate(exp.expedition_date)})
+                      {getMountainName(exp.mountain_id, mountainCatalog)} ·{' '}
+                      {getTrailName(exp.mountain_id, exp.trail_id, mountainCatalog)} (
+                      {formatDate(exp.expedition_date)})
                     </option>
                   ))}
                 </select>
@@ -651,6 +908,7 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
                   expedition={activeExpedition}
                   expectedWaste={expectedWaste}
                   verifications={verifications}
+                  mountainCatalog={mountainCatalog}
                   onJumpToLogistics={() => setSubTab('logistics')}
                 />
               ) : (
@@ -686,6 +944,7 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
                         items={draftCheckin}
                         expectedWaste={savedExpectedForActive}
                         confirmedNotice={logisticsConfirmedNotice}
+                        isSaving={savingLogistics}
                         onAddManualItem={() => {
                           setLogisticsConfirmedNotice(false);
                           setDraftCheckin((prev) => [
@@ -725,6 +984,7 @@ export const ExpeditionsPage: React.FC<ExpeditionsPageProps> = ({
                         stage="DESCENT"
                         items={draftDescent}
                         confirmedNotice={descentConfirmedNotice}
+                        isSaving={savingDescent}
                         onAddManualItem={() => {
                           setDescentConfirmedNotice(false);
                           setDraftDescent((prev) => [

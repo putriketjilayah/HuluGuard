@@ -1,9 +1,11 @@
 import type {
   ExpeditionRecord,
   HikerProfile,
-  HotspotReport,
+  MountainCatalogAuditEntry,
+  MountainRegistry,
   SyncLogEntry,
   SyncQueueItem,
+  TrailOperationalStatus,
 } from '../types/huluguard';
 import { detectSyncConflict, generateUuid } from '../utils/hikerDomain';
 
@@ -40,22 +42,6 @@ export function buildProfileSyncQueueItem(
   };
 }
 
-export function buildHotspotSyncQueueItem(
-  hotspot: HotspotReport,
-  actionSummary: string
-): SyncQueueItem {
-  return {
-    id: generateUuid(),
-    idempotency_key: `idem-hotspot-${hotspot.id}-v${hotspot.version}`,
-    record_id: hotspot.id,
-    record_type: 'HOTSPOT_REPORT',
-    action_summary: actionSummary,
-    base_version: hotspot.version,
-    created_at: new Date().toISOString(),
-    status: 'PENDING',
-  };
-}
-
 export interface ServerSyncResponsePayload {
   ok: boolean;
   synced_at: string;
@@ -68,11 +54,6 @@ export interface ServerSyncResponsePayload {
     id: string;
     sync_status: 'SYNCED';
   }>;
-  hotspotResults: Array<{
-    id: string;
-    sync_status: 'SYNCED' | 'CONFLICT_REVIEW';
-    message: string | null;
-  }>;
   queueResults: Array<{
     id: string;
     idempotency_key: string;
@@ -83,11 +64,11 @@ export interface ServerSyncResponsePayload {
 
 export interface SyncExecutionResult {
   ok: boolean;
+  unauthorized?: boolean;
   syncedAt: string | null;
   errorMessage: string | null;
   expeditions: ExpeditionRecord[];
   profiles: HikerProfile[];
-  hotspots: HotspotReport[];
   queue: SyncQueueItem[];
   logs: SyncLogEntry[];
 }
@@ -95,9 +76,9 @@ export interface SyncExecutionResult {
 export function markSyncFailurePreservingLocal(params: {
   expeditions: ExpeditionRecord[];
   profiles: HikerProfile[];
-  hotspots: HotspotReport[];
   queue: SyncQueueItem[];
   reason: string;
+  unauthorized?: boolean;
   nowIso?: string;
 }): SyncExecutionResult {
   const nowIso = params.nowIso ?? new Date().toISOString();
@@ -134,29 +115,12 @@ export function markSyncFailurePreservingLocal(params: {
     return prof;
   });
 
-  const nextHotspots = params.hotspots.map((hs) => {
-    if (hs.sync_status === 'PENDING_SYNC' || hs.sync_status === 'LOCAL_ONLY') {
-      logs.push({
-        id: generateUuid(),
-        record_id: hs.id,
-        record_type: 'HOTSPOT_REPORT',
-        sync_status: 'SYNC_FAILED',
-        error_message: params.reason,
-        synced_at: nowIso,
-      });
-      return {
-        ...hs,
-        sync_status: 'SYNC_FAILED' as const,
-      };
-    }
-    return hs;
-  });
-
   const nextQueue = params.queue.map((item) =>
     item.status === 'PENDING'
       ? {
           ...item,
           status: 'FAILED' as const,
+          error_message: params.reason,
         }
       : item
   );
@@ -174,11 +138,11 @@ export function markSyncFailurePreservingLocal(params: {
 
   return {
     ok: false,
+    unauthorized: params.unauthorized,
     syncedAt: null,
     errorMessage: params.reason,
     expeditions: nextExpeditions,
     profiles: nextProfiles,
-    hotspots: nextHotspots,
     queue: nextQueue,
     logs,
   };
@@ -187,7 +151,6 @@ export function markSyncFailurePreservingLocal(params: {
 export function reconcileSyncServerResponse(params: {
   expeditions: ExpeditionRecord[];
   profiles: HikerProfile[];
-  hotspots: HotspotReport[];
   queue: SyncQueueItem[];
   serverPayload: ServerSyncResponsePayload;
 }): SyncExecutionResult {
@@ -195,7 +158,6 @@ export function reconcileSyncServerResponse(params: {
   const logs: SyncLogEntry[] = [];
   const expMap = new Map(serverPayload.expeditionResults.map((r) => [r.id, r]));
   const profMap = new Map(serverPayload.profileResults.map((r) => [r.id, r]));
-  const spotMap = new Map(serverPayload.hotspotResults.map((r) => [r.id, r]));
   const queueMap = new Map(serverPayload.queueResults.map((r) => [r.id, r]));
 
   const nextExpeditions = params.expeditions.map((exp) => {
@@ -232,29 +194,13 @@ export function reconcileSyncServerResponse(params: {
     };
   });
 
-  const nextHotspots = params.hotspots.map((hs) => {
-    const res = spotMap.get(hs.id);
-    if (!res) return hs;
-    logs.push({
-      id: generateUuid(),
-      record_id: hs.id,
-      record_type: 'HOTSPOT_REPORT',
-      sync_status: res.sync_status,
-      error_message: res.message,
-      synced_at: serverPayload.synced_at,
-    });
-    return {
-      ...hs,
-      sync_status: res.sync_status,
-    };
-  });
-
   const nextQueue = params.queue.map((item) => {
     const res = queueMap.get(item.id);
     if (!res) return item;
     return {
       ...item,
       status: res.status,
+      error_message: undefined,
     };
   });
 
@@ -264,7 +210,6 @@ export function reconcileSyncServerResponse(params: {
     errorMessage: null,
     expeditions: nextExpeditions,
     profiles: nextProfiles,
-    hotspots: nextHotspots,
     queue: nextQueue,
     logs,
   };
@@ -273,41 +218,47 @@ export function reconcileSyncServerResponse(params: {
 export async function runHybridCloudSync(params: {
   expeditions: ExpeditionRecord[];
   profiles: HikerProfile[];
-  hotspots: HotspotReport[];
   queue: SyncQueueItem[];
+  authToken?: string | null;
   fetchFn?: typeof fetch;
 }): Promise<SyncExecutionResult> {
   const pendingExpeditions = params.expeditions.filter(
     (e) => e.sync_status !== 'SYNCED'
   );
-  const pendingProfiles = params.profiles.filter(
-    (p) => p.sync_status !== 'SYNCED'
-  );
-  const pendingHotspots = params.hotspots.filter(
-    (h) => h.sync_status !== 'SYNCED'
-  );
+  // Strip base64 avatar image from bulk sync payload so slow mountain connections stay light
+  const pendingProfiles = params.profiles
+    .filter((p) => p.sync_status !== 'SYNCED')
+    .map(({ avatar_data_url: _omitAvatar, ...rest }) => rest);
   const pendingQueue = params.queue.filter(
     (q) => q.status === 'PENDING' || q.status === 'FAILED'
   );
 
-  // Strip photos from hotspot sync payload so sync stays light & fast on slow networks
-  const lightweightHotspots = pendingHotspots.map(({ photo_data_url: _omit, ...rest }) => rest);
-
   const fetcher = params.fetchFn ?? fetch;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (params.authToken) {
+    headers.Authorization = `Bearer ${params.authToken}`;
+  }
 
   try {
     const response = await fetcher('/api/sync', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: JSON.stringify({
         expeditions: pendingExpeditions,
         profiles: pendingProfiles,
-        hotspots: lightweightHotspots,
         queue: pendingQueue,
       }),
     });
+
+    if (response.status === 401 || response.status === 403) {
+      return markSyncFailurePreservingLocal({
+        ...params,
+        unauthorized: true,
+        reason: `Sesi sinkronisasi tidak sah atau berakhir (HTTP ${response.status}). Data lokal tetap aman di IndexedDB.`,
+      });
+    }
 
     if (!response.ok) {
       return markSyncFailurePreservingLocal({
@@ -327,7 +278,6 @@ export async function runHybridCloudSync(params: {
     return reconcileSyncServerResponse({
       expeditions: params.expeditions,
       profiles: params.profiles,
-      hotspots: params.hotspots,
       queue: params.queue,
       serverPayload: payload,
     });
@@ -339,15 +289,135 @@ export async function runHybridCloudSync(params: {
   }
 }
 
+export async function fetchMountainCatalogFromServer(): Promise<{
+  ok: boolean;
+  mountains?: MountainRegistry[];
+  audits?: MountainCatalogAuditEntry[];
+}> {
+  try {
+    const resp = await fetch('/api/mountains');
+    if (!resp.ok) return { ok: false };
+    const json = (await resp.json().catch(() => null)) as {
+      ok?: boolean;
+      mountains?: MountainRegistry[];
+      audits?: MountainCatalogAuditEntry[];
+    } | null;
+    if (!json?.ok || !Array.isArray(json.mountains)) return { ok: false };
+    return {
+      ok: true,
+      mountains: json.mountains,
+      audits: Array.isArray(json.audits) ? json.audits : [],
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function updateTrailStatusOnServer(params: {
+  officerToken: string;
+  mountainId: string;
+  trailId: string;
+  operationalStatus: TrailOperationalStatus;
+  reason: string;
+}): Promise<{
+  ok: boolean;
+  mountains?: MountainRegistry[];
+  audits?: MountainCatalogAuditEntry[];
+  errorMessage?: string;
+}> {
+  try {
+    const resp = await fetch('/api/mountains/trail-status', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.officerToken}`,
+      },
+      body: JSON.stringify({
+        mountain_id: params.mountainId,
+        trail_id: params.trailId,
+        operational_status: params.operationalStatus,
+        reason: params.reason,
+      }),
+    });
+    const json = (await resp.json().catch(() => null)) as {
+      ok?: boolean;
+      mountains?: MountainRegistry[];
+      audits?: MountainCatalogAuditEntry[];
+      message?: string;
+    } | null;
+    if (!resp.ok || !json?.ok) {
+      return {
+        ok: false,
+        errorMessage: json?.message ?? `HTTP ${resp.status}`,
+      };
+    }
+    return {
+      ok: true,
+      mountains: json.mountains,
+      audits: json.audits,
+    };
+  } catch {
+    return {
+      ok: false,
+      errorMessage: 'Tidak dapat menghubungi server saat memperbarui status jalur.',
+    };
+  }
+}
+
+export async function importMountainCatalogOnServer(params: {
+  officerToken: string;
+  entries: MountainRegistry[];
+  reason: string;
+}): Promise<{
+  ok: boolean;
+  mountains?: MountainRegistry[];
+  audits?: MountainCatalogAuditEntry[];
+  errorMessage?: string;
+}> {
+  try {
+    const resp = await fetch('/api/mountains/import', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.officerToken}`,
+      },
+      body: JSON.stringify({
+        entries: params.entries,
+        reason: params.reason,
+      }),
+    });
+    const json = (await resp.json().catch(() => null)) as {
+      ok?: boolean;
+      mountains?: MountainRegistry[];
+      audits?: MountainCatalogAuditEntry[];
+      message?: string;
+    } | null;
+    if (!resp.ok || !json?.ok) {
+      return {
+        ok: false,
+        errorMessage: json?.message ?? `HTTP ${resp.status}`,
+      };
+    }
+    return {
+      ok: true,
+      mountains: json.mountains,
+      audits: json.audits,
+    };
+  } catch {
+    return {
+      ok: false,
+      errorMessage: 'Gagal mengirim pembaruan database gunung ke server.',
+    };
+  }
+}
+
 export function runSimulatedCloudSync(params: {
   expeditions: ExpeditionRecord[];
   profiles: HikerProfile[];
-  hotspots?: HotspotReport[];
   queue: SyncQueueItem[];
 }): {
   expeditions: ExpeditionRecord[];
   profiles: HikerProfile[];
-  hotspots: HotspotReport[];
   queue: SyncQueueItem[];
   logs: SyncLogEntry[];
 } {
@@ -423,24 +493,6 @@ export function runSimulatedCloudSync(params: {
     return prof;
   });
 
-  const nextHotspots = (params.hotspots ?? []).map((hs) => {
-    if (hs.sync_status !== 'SYNCED') {
-      logs.push({
-        id: generateUuid(),
-        record_id: hs.id,
-        record_type: 'HOTSPOT_REPORT',
-        sync_status: 'SYNCED',
-        error_message: null,
-        synced_at: nowIso,
-      });
-      return {
-        ...hs,
-        sync_status: 'SYNCED' as const,
-      };
-    }
-    return hs;
-  });
-
   const nextQueue = params.queue.map((item) => {
     const isConflict = nextExpeditions.some(
       (e) => e.id === item.record_id && e.sync_status === 'CONFLICT_REVIEW'
@@ -454,7 +506,6 @@ export function runSimulatedCloudSync(params: {
   return {
     expeditions: nextExpeditions,
     profiles: nextProfiles,
-    hotspots: nextHotspots,
     queue: nextQueue,
     logs,
   };

@@ -6,8 +6,8 @@ import { generateUuid } from '../utils/hikerDomain';
 const MODEL_PATH = '/models/best.onnx';
 const LABELS_PATH = '/models/labels.txt';
 const INPUT_SIZE = 640;
-const CONF_THRESHOLD = 0.35;
-const IOU_THRESHOLD = 0.45;
+export const DEFAULT_CONF_THRESHOLD = 0.35;
+export const DEFAULT_IOU_THRESHOLD = 0.45;
 
 let cachedSession: ort.InferenceSession | null = null;
 let cachedLabels: WasteClassId[] | null = null;
@@ -169,19 +169,36 @@ function iouBox(
   return union > 0 ? inter / union : 0;
 }
 
+export interface DecodeYoloOptions {
+  confThreshold?: number;
+  iouThreshold?: number;
+}
+
 /**
  * Decodes YOLO11 ONNX [1, 4 + numClasses, numBoxes] output tensor and applies NMS.
+ * Never fabricates classes: returns [] when no boxes pass confidence threshold.
  */
 export function decodeYolo11Output(
   data: Float32Array,
   dims: readonly number[],
   labels: WasteClassId[],
-  letterbox: { scale: number; padX: number; padY: number; origW: number; origH: number }
+  letterbox: { scale: number; padX: number; padY: number; origW: number; origH: number },
+  options: DecodeYoloOptions = {}
 ): DetectedBoundingBox[] {
+  const confThreshold = options.confThreshold ?? DEFAULT_CONF_THRESHOLD;
+  const iouThreshold = options.iouThreshold ?? DEFAULT_IOU_THRESHOLD;
   const numClasses = labels.length;
   const channels = dims[1] ?? 4 + numClasses;
   const numBoxes = dims[2] ?? 8400;
-  if (channels < 4 + numClasses || data.length < channels * numBoxes) {
+  if (
+    numClasses === 0 ||
+    channels < 4 + numClasses ||
+    numBoxes <= 0 ||
+    data.length < channels * numBoxes ||
+    letterbox.scale <= 0 ||
+    letterbox.origW <= 0 ||
+    letterbox.origH <= 0
+  ) {
     return [];
   }
 
@@ -193,20 +210,24 @@ export function decodeYolo11Output(
 
   for (let i = 0; i < numBoxes; i++) {
     let bestScore = 0;
-    let bestClassIdx = 0;
+    let bestClassIdx = -1;
     for (let c = 0; c < numClasses; c++) {
       const score = data[(4 + c) * numBoxes + i];
-      if (score > bestScore) {
+      if (Number.isFinite(score) && score > bestScore) {
         bestScore = score;
         bestClassIdx = c;
       }
     }
-    if (bestScore < CONF_THRESHOLD) continue;
+    if (bestClassIdx < 0 || bestScore < confThreshold) continue;
 
     const cx = data[0 * numBoxes + i];
     const cy = data[1 * numBoxes + i];
     const w = data[2 * numBoxes + i];
     const h = data[3 * numBoxes + i];
+    if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(w) || !Number.isFinite(h)) {
+      continue;
+    }
+    if (w <= 0 || h <= 0) continue;
 
     const x1 = (cx - w / 2 - letterbox.padX) / letterbox.scale / letterbox.origW;
     const y1 = (cy - h / 2 - letterbox.padY) / letterbox.scale / letterbox.origH;
@@ -218,9 +239,12 @@ export function decodeYolo11Output(
     const clampedW = Math.max(0.02, Math.min(1 - clampedX, bw));
     const clampedH = Math.max(0.02, Math.min(1 - clampedY, bh));
 
+    const label = labels[bestClassIdx];
+    if (!label) continue;
+
     candidates.push({
-      class_name: labels[bestClassIdx] ?? 'other_waste',
-      confidence: Math.round(bestScore * 100) / 100,
+      class_name: label,
+      confidence: Math.round(Math.min(1, bestScore) * 100) / 100,
       bbox: [clampedX, clampedY, clampedW, clampedH],
     });
   }
@@ -230,7 +254,7 @@ export function decodeYolo11Output(
 
   for (const cand of candidates) {
     const overlaps = kept.some(
-      (k) => k.class_name === cand.class_name && iouBox(k.bbox, cand.bbox) > IOU_THRESHOLD
+      (k) => k.class_name === cand.class_name && iouBox(k.bbox, cand.bbox) > iouThreshold
     );
     if (!overlaps) {
       kept.push({
@@ -256,51 +280,59 @@ export async function runOnnxYoloInference(dataUrl: string): Promise<{
     return { ok: false, detections: [], reason: 'MODEL_WEIGHTS_NOT_PRESENT' };
   }
 
-  const labels = await loadOnnxLabels();
-  const img = await loadDataUrlImage(dataUrl);
-  const origW = img.naturalWidth || img.width || INPUT_SIZE;
-  const origH = img.naturalHeight || img.height || INPUT_SIZE;
+  try {
+    const labels = await loadOnnxLabels();
+    const img = await loadDataUrlImage(dataUrl);
+    const origW = img.naturalWidth || img.width || INPUT_SIZE;
+    const origH = img.naturalHeight || img.height || INPUT_SIZE;
 
-  const scale = Math.min(INPUT_SIZE / origW, INPUT_SIZE / origH);
-  const drawW = Math.round(origW * scale);
-  const drawH = Math.round(origH * scale);
-  const padX = Math.floor((INPUT_SIZE - drawW) / 2);
-  const padY = Math.floor((INPUT_SIZE - drawH) / 2);
+    const scale = Math.min(INPUT_SIZE / origW, INPUT_SIZE / origH);
+    const drawW = Math.round(origW * scale);
+    const drawH = Math.round(origH * scale);
+    const padX = Math.floor((INPUT_SIZE - drawW) / 2);
+    const padY = Math.floor((INPUT_SIZE - drawH) / 2);
 
-  const canvas = document.createElement('canvas');
-  canvas.width = INPUT_SIZE;
-  canvas.height = INPUT_SIZE;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    return { ok: false, detections: [], reason: 'CANVAS_UNAVAILABLE' };
+    const canvas = document.createElement('canvas');
+    canvas.width = INPUT_SIZE;
+    canvas.height = INPUT_SIZE;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return { ok: false, detections: [], reason: 'CANVAS_UNAVAILABLE' };
+    }
+
+    ctx.fillStyle = '#727272';
+    ctx.fillRect(0, 0, INPUT_SIZE, INPUT_SIZE);
+    ctx.drawImage(img, padX, padY, drawW, drawH);
+
+    const pixels = ctx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE).data;
+    const floatData = new Float32Array(3 * INPUT_SIZE * INPUT_SIZE);
+    const planeSize = INPUT_SIZE * INPUT_SIZE;
+
+    for (let i = 0; i < planeSize; i++) {
+      floatData[i] = pixels[i * 4] / 255;
+      floatData[planeSize + i] = pixels[i * 4 + 1] / 255;
+      floatData[2 * planeSize + i] = pixels[i * 4 + 2] / 255;
+    }
+
+    const inputName = session.inputNames[0] ?? 'images';
+    const tensor = new ort.Tensor('float32', floatData, [1, 3, INPUT_SIZE, INPUT_SIZE]);
+    const outputs = await session.run({ [inputName]: tensor });
+    const firstOutput = outputs[session.outputNames[0] ?? 'output0'];
+    const raw = firstOutput.data as Float32Array;
+    const detections = decodeYolo11Output(raw, firstOutput.dims, labels, {
+      scale,
+      padX,
+      padY,
+      origW,
+      origH,
+    });
+
+    return { ok: true, detections };
+  } catch (err) {
+    return {
+      ok: false,
+      detections: [],
+      reason: err instanceof Error ? err.message : 'ONNX_INFERENCE_FAILED',
+    };
   }
-
-  ctx.fillStyle = '#727272';
-  ctx.fillRect(0, 0, INPUT_SIZE, INPUT_SIZE);
-  ctx.drawImage(img, padX, padY, drawW, drawH);
-
-  const pixels = ctx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE).data;
-  const floatData = new Float32Array(3 * INPUT_SIZE * INPUT_SIZE);
-  const planeSize = INPUT_SIZE * INPUT_SIZE;
-
-  for (let i = 0; i < planeSize; i++) {
-    floatData[i] = pixels[i * 4] / 255;
-    floatData[planeSize + i] = pixels[i * 4 + 1] / 255;
-    floatData[2 * planeSize + i] = pixels[i * 4 + 2] / 255;
-  }
-
-  const inputName = session.inputNames[0] ?? 'images';
-  const tensor = new ort.Tensor('float32', floatData, [1, 3, INPUT_SIZE, INPUT_SIZE]);
-  const outputs = await session.run({ [inputName]: tensor });
-  const firstOutput = outputs[session.outputNames[0] ?? 'output0'];
-  const raw = firstOutput.data as Float32Array;
-  const detections = decodeYolo11Output(raw, firstOutput.dims, labels, {
-    scale,
-    padX,
-    padY,
-    origW,
-    origH,
-  });
-
-  return { ok: true, detections };
 }

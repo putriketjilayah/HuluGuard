@@ -2,6 +2,8 @@ export type LanguageCode = 'id-ID' | 'en';
 
 export type UserRole = 'pendaki' | 'petugas';
 
+export type OfficerRoleLevel = 'petugas' | 'admin';
+
 export type SyncStatus =
   | 'LOCAL_ONLY'
   | 'PENDING_SYNC'
@@ -37,12 +39,11 @@ export type WasteClassId =
   | 'carton_packaging'
   | 'disposable_container';
 
-export type AuthMethod = 'otp' | 'qr';
+export type AuthMethod = 'otp' | 'password';
 
 export type AppPage =
   | 'beranda'
   | 'ekspedisi'
-  | 'peta'
   | 'pemeriksaan'
   | 'riwayat'
   | 'profil'
@@ -52,6 +53,8 @@ export interface HikerProfile {
   id: string; // UUID primary key
   hiker_id: string; // Permanent public Universal Hiker ID (e.g. HK-7K2M9P)
   full_name: string;
+  avatar_data_url?: string | null;
+  password_configured?: boolean;
   preferred_language: LanguageCode;
   account_status: AccountStatus;
   created_at: string;
@@ -80,22 +83,75 @@ export interface TrustedDevice {
   is_current_device?: boolean;
 }
 
+export type TrailOperationalStatus =
+  | 'OPEN'
+  | 'CLOSED'
+  | 'TEMPORARILY_CLOSED'
+  | 'UNKNOWN';
+
+export type MountainStatus =
+  | 'ACTIVE'
+  | 'CLOSED'
+  | 'MAINTENANCE'
+  | 'UNKNOWN';
+
+export type IndonesiaIslandRegion =
+  | 'Sumatera'
+  | 'Jawa'
+  | 'Bali'
+  | 'Nusa Tenggara'
+  | 'Kalimantan'
+  | 'Sulawesi'
+  | 'Maluku'
+  | 'Papua';
+
 export interface TrailRegistry {
-  id: string; // UUID or stable trail registry key
-  mountain_id: string;
+  id: string; // UUID
+  mountain_id: string; // FK -> MountainRegistry.id (UUID)
   trail_name: string;
-  trail_status: 'OPEN' | 'CLOSED';
+  basecamp_name: string;
+  starting_location: string;
   post_name: string;
+  latitude: number | null;
+  longitude: number | null;
+  managing_authority: string;
+  operational_status: TrailOperationalStatus;
+  trail_status: 'OPEN' | 'CLOSED'; // Derived helper for compatibility
+  status_updated_at: string;
+  source_url: string;
+  last_verified_at: string;
+  data_verified: boolean;
 }
 
 export interface MountainRegistry {
-  id: string;
+  id: string; // UUID
   mountain_name: string;
+  alternative_names: string[];
+  island: IndonesiaIslandRegion;
   province: string;
+  regency: string;
   country: string;
-  elevation_m: number;
-  mountain_status: 'ACTIVE' | 'CLOSED' | 'MAINTENANCE';
+  elevation_masl: number;
+  elevation_m: number; // Alias matching elevation_masl
+  managing_authority: string;
+  mountain_status: MountainStatus;
+  source_url: string;
+  last_verified_at: string;
+  data_verified: boolean;
   trails: TrailRegistry[];
+}
+
+export interface MountainCatalogAuditEntry {
+  id: string;
+  action: 'TRAIL_STATUS_UPDATE' | 'CATALOG_IMPORT' | 'MOUNTAIN_UPDATE';
+  mountain_id: string;
+  trail_id?: string | null;
+  officer_id: string;
+  officer_name: string;
+  previous_status?: string | null;
+  new_status?: string | null;
+  reason: string;
+  created_at: string;
 }
 
 export interface ExpeditionRecord {
@@ -142,7 +198,8 @@ export interface ExpeditionPhoto {
   height: number;
   size_bytes: number;
   detections: DetectedBoundingBox[];
-  detection_mode: 'DEMO' | 'ONNX';
+  detection_mode: 'DEMO' | 'ONNX' | 'ONNX_EMPTY' | 'UNAVAILABLE';
+  detection_message?: string;
   captured_at: string;
 }
 
@@ -189,6 +246,21 @@ export interface DescentComparisonRow {
   officer_corrected: boolean;
 }
 
+export interface VerificationRevisionEntry {
+  id: string;
+  revision_number: number;
+  officer_id: string;
+  officer_name: string;
+  reason: string;
+  revised_at: string;
+  before_status: VerificationStatusCode;
+  after_status: VerificationStatusCode;
+  before_points: number;
+  after_points: number;
+  before_rows: DescentComparisonRow[];
+  after_rows: DescentComparisonRow[];
+}
+
 export interface VerificationRecord {
   id: string; // UUID
   expedition_id: string; // FK -> ExpeditionRecord.id
@@ -204,7 +276,9 @@ export interface VerificationRecord {
   qr_payload_digest: string;
   points_awarded?: number;
   comparison_snapshot?: DescentComparisonRow[];
+  revision_history?: VerificationRevisionEntry[];
   verified_at: string;
+  revised_at?: string | null;
   sync_status: SyncStatus;
 }
 
@@ -252,7 +326,8 @@ export interface SyncQueueItem {
     | 'DESCENT_WASTE'
     | 'VERIFICATION_STAMP'
     | 'DESCENT_VERIFICATION'
-    | 'HOTSPOT_REPORT';
+    | 'DESCENT_REVISION'
+    | 'CATALOG_UPDATE';
   action_summary: string;
   base_version: number;
   created_at: string;
@@ -269,16 +344,6 @@ export interface SyncLogEntry {
   synced_at: string;
 }
 
-export interface QrLoginSession {
-  session_id: string; // UUID
-  nonce: string; // Single-use ephemeral pairing code
-  device_label: string;
-  created_at: string;
-  expires_at: string;
-  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED' | 'CONSUMED';
-  approved_by_hiker_uuid?: string;
-}
-
 export interface AuthSession {
   session_id: string;
   hiker_uuid: string;
@@ -287,6 +352,16 @@ export interface AuthSession {
   is_demo: boolean;
   authenticated_at: string;
   device_id: string;
+}
+
+export interface OfficerSession {
+  officer_id: string;
+  officer_name: string;
+  post_name: string;
+  role_level: OfficerRoleLevel;
+  authenticated_at: string;
+  expires_at: string;
+  is_demo: boolean;
 }
 
 export interface AppSettings {
@@ -300,6 +375,7 @@ export interface AppSettings {
   last_sync_at: string | null;
 }
 
+// Legacy/Internal compatibility stubs kept non-UI for demoData/hotspotDomain tests if needed
 export type HotspotClassId =
   | 'plastik'
   | 'kertas/kardus'
@@ -394,4 +470,3 @@ export interface MountainWasteReport {
   severe_active_count: number;
   estimated_volume_liter: number;
 }
-

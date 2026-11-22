@@ -11,25 +11,25 @@ import {
 import { getMountainName, getTrailInfo, getTrailName } from '../constants/mountains';
 import { useI18n } from '../i18n/I18nContext';
 import type {
-  AppSettings,
   CheckinItem,
   CheckinStampDecision,
   DescentWasteItem,
   ExpectedWasteItem,
   ExpeditionPhoto,
   ExpeditionRecord,
-  HotspotReport,
+  MountainRegistry,
+  OfficerSession,
   VerificationRecord,
   VerificationStatusCode,
   WasteClassId,
 } from '../types/huluguard';
+import { formatSignedPoints } from '../utils/hikerDomain';
 import {
   buildExpeditionCheckinQrPayload,
   computeQrPayloadDigest,
   parseExpeditionCheckinQrPayload,
 } from '../utils/qrStampDomain';
 import { DescentComparisonPanel } from './DescentComparisonPanel';
-import { OfficerHotspotPanel } from './OfficerHotspotPanel';
 import { PostStampCard } from './PostStampCard';
 
 interface InspectionsPageProps {
@@ -39,8 +39,8 @@ interface InspectionsPageProps {
   expectedWaste: ExpectedWasteItem[];
   descentWaste: DescentWasteItem[];
   verifications: VerificationRecord[];
-  hotspots: HotspotReport[];
-  settings: AppSettings;
+  mountainCatalog: MountainRegistry[];
+  officerSession: OfficerSession;
   onIssueCheckinStamp: (params: {
     expedition: ExpeditionRecord;
     postName: string;
@@ -56,7 +56,15 @@ interface InspectionsPageProps {
     postName: string;
     qrPayloadDigest: string;
   }) => Promise<boolean>;
-  onUpdateHotspot: (updated: HotspotReport) => Promise<void>;
+  onReviseDescent: (params: {
+    expedition: ExpeditionRecord;
+    existingVerification: VerificationRecord;
+    officerCounts: Partial<Record<WasteClassId, number>>;
+    finalDecision: VerificationStatusCode;
+    revisionReason: string;
+    postName: string;
+    qrPayloadDigest: string;
+  }) => Promise<boolean>;
 }
 
 type FilterTab = 'all' | 'checkin' | 'active' | 'done';
@@ -72,13 +80,13 @@ export const InspectionsPage: React.FC<InspectionsPageProps> = ({
   expectedWaste,
   descentWaste,
   verifications,
-  hotspots,
-  settings,
+  mountainCatalog,
+  officerSession,
   onIssueCheckinStamp,
   onFinalizeDescent,
-  onUpdateHotspot,
+  onReviseDescent,
 }) => {
-  const { t, formatDate, formatNumber } = useI18n();
+  const { t, formatDate } = useI18n();
   const [filter, setFilter] = useState<FilterTab>('all');
   const [selectedId, setSelectedId] = useState<string | null>(
     expeditions[0]?.id ?? null
@@ -143,7 +151,11 @@ export const InspectionsPage: React.FC<InspectionsPageProps> = ({
   }, [selectedExpedition?.id]);
 
   const selectedTrail = selectedExpedition
-    ? getTrailInfo(selectedExpedition.mountain_id, selectedExpedition.trail_id)
+    ? getTrailInfo(
+        selectedExpedition.mountain_id,
+        selectedExpedition.trail_id,
+        mountainCatalog
+      )
     : undefined;
 
   const selectedLogistics = selectedExpedition
@@ -216,7 +228,7 @@ export const InspectionsPage: React.FC<InspectionsPageProps> = ({
     setQrMatchedBanner(
       t('qrStamp.qrMatchedBanner', {
         hikerId: match.hiker_id,
-        mountain: getMountainName(match.mountain_id),
+        mountain: getMountainName(match.mountain_id, mountainCatalog),
         digest,
       })
     );
@@ -411,7 +423,8 @@ export const InspectionsPage: React.FC<InspectionsPageProps> = ({
               <option value="">{t('qrStamp.scanDemoPlaceholder')}</option>
               {awaitingCheckinExpeditions.map((exp) => (
                 <option key={exp.id} value={exp.id}>
-                  {exp.hiker_id} · {exp.hiker_name} — {getMountainName(exp.mountain_id)}
+                  {exp.hiker_id} · {exp.hiker_name} —{' '}
+                  {getMountainName(exp.mountain_id, mountainCatalog)}
                 </option>
               ))}
             </select>
@@ -508,8 +521,8 @@ export const InspectionsPage: React.FC<InspectionsPageProps> = ({
                       <div className="mt-2 flex items-center gap-1.5 text-xs text-[#3E5246]">
                         <Mountain className="h-3.5 w-3.5 text-[#607565]" aria-hidden="true" />
                         <span>
-                          {getMountainName(exp.mountain_id)} ·{' '}
-                          {getTrailName(exp.mountain_id, exp.trail_id)}
+                          {getMountainName(exp.mountain_id, mountainCatalog)} ·{' '}
+                          {getTrailName(exp.mountain_id, exp.trail_id, mountainCatalog)}
                         </span>
                       </div>
 
@@ -518,9 +531,13 @@ export const InspectionsPage: React.FC<InspectionsPageProps> = ({
                         {exp.verification_status && (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span>
-                              {t(`statuses.verification.${exp.verification_status}`)} (+
-                              {formatNumber(exp.points_earned)})
+                            <span
+                              className={
+                                exp.points_earned < 0 ? 'text-[#8C3B2B]' : 'text-[#263F35]'
+                              }
+                            >
+                              {t(`statuses.verification.${exp.verification_status}`)} (
+                              {formatSignedPoints(exp.points_earned)})
                             </span>
                           </>
                         )}
@@ -569,8 +586,12 @@ export const InspectionsPage: React.FC<InspectionsPageProps> = ({
                 <div>
                   <dt className="text-xs text-[#607565]">{t('inspections.mountainTrailLabel')}</dt>
                   <dd className="mt-0.5 font-medium text-[#263F35]">
-                    {getMountainName(selectedExpedition.mountain_id)} —{' '}
-                    {getTrailName(selectedExpedition.mountain_id, selectedExpedition.trail_id)}
+                    {getMountainName(selectedExpedition.mountain_id, mountainCatalog)} —{' '}
+                    {getTrailName(
+                      selectedExpedition.mountain_id,
+                      selectedExpedition.trail_id,
+                      mountainCatalog
+                    )}
                   </dd>
                 </div>
 
@@ -702,7 +723,7 @@ export const InspectionsPage: React.FC<InspectionsPageProps> = ({
                     {t('qrStamp.officerDecisionTitle')}
                   </h3>
                   <span className="text-xs font-mono text-[#607565]">
-                    {settings.officer_id} · {selectedDigest}
+                    {officerSession.officer_id} · {selectedDigest}
                   </span>
                 </div>
 
@@ -776,6 +797,7 @@ export const InspectionsPage: React.FC<InspectionsPageProps> = ({
                 postName={selectedTrail?.post_name ?? 'Pos Pendakian'}
                 qrPayloadDigest={selectedDigest}
                 onFinalizeDescent={onFinalizeDescent}
+                onReviseDescent={onReviseDescent}
               />
 
               {selectedExpedition.personal_notes && (
@@ -802,13 +824,6 @@ export const InspectionsPage: React.FC<InspectionsPageProps> = ({
           )}
         </section>
       </div>
-
-      <OfficerHotspotPanel
-        hotspots={hotspots}
-        expeditions={expeditions}
-        settings={settings}
-        onUpdateHotspot={onUpdateHotspot}
-      />
     </div>
   );
 };

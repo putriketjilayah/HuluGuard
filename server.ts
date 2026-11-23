@@ -1290,6 +1290,7 @@ async function startServer() {
   // Gemini Multimodal Vision API Proxy (Semifinal Prototype)
   // ---------------------------------------------------------------------------
   const GEMINI_VISION_MODEL = 'gemini-4-hydrogen';
+  const GEMINI_VISION_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
   const WASTE_CAT_ORDER: WasteCategoryId[] = [
     'plastic_bottle',
     'food_wrapper',
@@ -1349,6 +1350,56 @@ async function startServer() {
     };
   }
 
+  function isTransientVisionError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err);
+    return /503|UNAVAILABLE|high demand|500|INTERNAL|ECONNRESET|ETIMEDOUT|temporarily unavailable/i.test(
+      msg
+    );
+  }
+
+  async function generateServerVisionWithRetry(
+    ai: GoogleGenAI,
+    params: {
+      contents: {
+        parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }>;
+      };
+      responseSchema: Record<string, unknown>;
+    }
+  ) {
+    const attempts: Array<{ model: string; delayMs: number; useLowThinking: boolean }> = [
+      { model: GEMINI_VISION_MODEL, delayMs: 0, useLowThinking: true },
+      { model: GEMINI_VISION_MODEL, delayMs: 900, useLowThinking: true },
+      { model: GEMINI_VISION_FALLBACK_MODEL, delayMs: 400, useLowThinking: false },
+    ];
+
+    let lastError: unknown;
+    for (const step of attempts) {
+      if (step.delayMs > 0) {
+        await new Promise((r) => setTimeout(r, step.delayMs));
+      }
+      try {
+        const response = await ai.models.generateContent({
+          model: step.model,
+          contents: params.contents,
+          config: {
+            ...(step.useLowThinking
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            responseMimeType: 'application/json',
+            responseSchema: params.responseSchema,
+          },
+        });
+        return { response, modelUsed: step.model };
+      } catch (err) {
+        lastError = err;
+        if (!isTransientVisionError(err)) {
+          throw err;
+        }
+      }
+    }
+    throw lastError;
+  }
+
   function mapGeminiErrorResponse(err: unknown): { status: number; message: string } {
     const msg = err instanceof Error ? err.message : String(err);
     if (/403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(msg)) {
@@ -1363,6 +1414,13 @@ async function startServer() {
         status: 429,
         message:
           'Kuota permintaan Gemini Vision API sedang penuh sementara. Coba lagi beberapa saat atau periksa kuota API key.',
+      };
+    }
+    if (isTransientVisionError(err)) {
+      return {
+        status: 503,
+        message:
+          'Server Gemini Vision sedang mengalami lonjakan trafik sementara (503). Tunggu beberapa detik lalu ketuk Coba Analisis Ulang.',
       };
     }
     if (/404|NOT_FOUND/i.test(msg)) {
@@ -1434,8 +1492,7 @@ async function startServer() {
       .join('\n');
 
     try {
-      const response = await clientCheck.ai.models.generateContent({
-        model: GEMINI_VISION_MODEL,
+      const { response, modelUsed } = await generateServerVisionWithRetry(clientCheck.ai, {
         contents: {
           parts: [
             {
@@ -1447,73 +1504,69 @@ async function startServer() {
             { text: promptText },
           ],
         },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              detected_waste_items: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    category: {
-                      type: Type.STRING,
-                      description:
-                        'Must be one of: plastic_bottle, food_wrapper, metal_can, other_waste',
-                    },
-                    item_label: {
-                      type: Type.STRING,
-                      description: 'Indonesian label for the item (e.g. Botol Air Mineral 600ml)',
-                    },
-                    quantity: {
-                      type: Type.INTEGER,
-                      description: 'Count of items visible (>= 1)',
-                    },
-                    confidence: {
-                      type: Type.NUMBER,
-                      description: 'Confidence score between 0.0 and 1.0',
-                    },
-                    visual_notes: {
-                      type: Type.STRING,
-                      description: 'Short Indonesian note describing location/appearance',
-                    },
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            detected_waste_items: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  category: {
+                    type: Type.STRING,
+                    description:
+                      'Must be one of: plastic_bottle, food_wrapper, metal_can, other_waste',
                   },
-                  required: ['category', 'item_label', 'quantity', 'confidence', 'visual_notes'],
-                },
-              },
-              excluded_reusable_gear: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    item_name: {
-                      type: Type.STRING,
-                      description: 'Indonesian name of reusable equipment (e.g. Tumbler Stainless)',
-                    },
-                    quantity: {
-                      type: Type.INTEGER,
-                    },
-                    confidence: {
-                      type: Type.NUMBER,
-                    },
-                    reason: {
-                      type: Type.STRING,
-                      description: 'Reason excluded as reusable gear',
-                    },
+                  item_label: {
+                    type: Type.STRING,
+                    description: 'Indonesian label for the item (e.g. Botol Air Mineral 600ml)',
                   },
-                  required: ['item_name', 'quantity', 'confidence', 'reason'],
+                  quantity: {
+                    type: Type.INTEGER,
+                    description: 'Count of items visible (>= 1)',
+                  },
+                  confidence: {
+                    type: Type.NUMBER,
+                    description: 'Confidence score between 0.0 and 1.0',
+                  },
+                  visual_notes: {
+                    type: Type.STRING,
+                    description: 'Short Indonesian note describing location/appearance',
+                  },
                 },
-              },
-              scene_summary: {
-                type: Type.STRING,
-                description:
-                  'Brief Indonesian summary of lighting condition and total logistics visibility',
+                required: ['category', 'item_label', 'quantity', 'confidence', 'visual_notes'],
               },
             },
-            required: ['detected_waste_items', 'excluded_reusable_gear', 'scene_summary'],
+            excluded_reusable_gear: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  item_name: {
+                    type: Type.STRING,
+                    description: 'Indonesian name of reusable equipment (e.g. Tumbler Stainless)',
+                  },
+                  quantity: {
+                    type: Type.INTEGER,
+                  },
+                  confidence: {
+                    type: Type.NUMBER,
+                  },
+                  reason: {
+                    type: Type.STRING,
+                    description: 'Reason excluded as reusable gear',
+                  },
+                },
+                required: ['item_name', 'quantity', 'confidence', 'reason'],
+              },
+            },
+            scene_summary: {
+              type: Type.STRING,
+              description:
+                'Brief Indonesian summary of lighting condition and total logistics visibility',
+            },
           },
+          required: ['detected_waste_items', 'excluded_reusable_gear', 'scene_summary'],
         },
       });
 
@@ -1559,7 +1612,7 @@ async function startServer() {
 
       res.json({
         ok: true,
-        engine: 'Gemini Multimodal Vision (gemini-4-hydrogen)',
+        engine: `Gemini Multimodal Vision (${modelUsed})`,
         analyzed_at: new Date().toISOString(),
         expected_waste_list: expectedWasteList,
         excluded_reusable_gear: excludedGear,
@@ -1652,66 +1705,61 @@ async function startServer() {
     parts.push({ text: promptText });
 
     try {
-      const response = await clientCheck.ai.models.generateContent({
-        model: GEMINI_VISION_MODEL,
+      const { response, modelUsed } = await generateServerVisionWithRetry(clientCheck.ai, {
         contents: { parts },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              recommended_status: {
-                type: Type.STRING,
-                description: 'Exactly one of: Match, Review, Plus-One',
-              },
-              category_counts: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    category: { type: Type.STRING },
-                    descent_detected_qty: { type: Type.INTEGER },
-                    confidence: { type: Type.NUMBER },
-                    condition_notes: {
-                      type: Type.STRING,
-                      description:
-                        'Indonesian visual note (e.g., gepeng/terlipat/kotor/utuh)',
-                    },
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            recommended_status: {
+              type: Type.STRING,
+              description: 'Exactly one of: Match, Review, Plus-One',
+            },
+            category_counts: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  category: { type: Type.STRING },
+                  descent_detected_qty: { type: Type.INTEGER },
+                  confidence: { type: Type.NUMBER },
+                  condition_notes: {
+                    type: Type.STRING,
+                    description:
+                      'Indonesian visual note (e.g., gepeng/terlipat/kotor/utuh)',
                   },
-                  required: ['category', 'descent_detected_qty', 'confidence', 'condition_notes'],
                 },
-              },
-              extra_items_found: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    category: { type: Type.STRING },
-                    item_label: { type: Type.STRING },
-                    quantity: { type: Type.INTEGER },
-                    notes: { type: Type.STRING },
-                  },
-                  required: ['category', 'item_label', 'quantity', 'notes'],
-                },
-              },
-              ai_explanation: {
-                type: Type.STRING,
-                description: 'Concise Indonesian explanation for Ranger human-in-the-loop panel',
-              },
-              lighting_or_damage_flags: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
+                required: ['category', 'descent_detected_qty', 'confidence', 'condition_notes'],
               },
             },
-            required: [
-              'recommended_status',
-              'category_counts',
-              'extra_items_found',
-              'ai_explanation',
-              'lighting_or_damage_flags',
-            ],
+            extra_items_found: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  category: { type: Type.STRING },
+                  item_label: { type: Type.STRING },
+                  quantity: { type: Type.INTEGER },
+                  notes: { type: Type.STRING },
+                },
+                required: ['category', 'item_label', 'quantity', 'notes'],
+              },
+            },
+            ai_explanation: {
+              type: Type.STRING,
+              description: 'Concise Indonesian explanation for Ranger human-in-the-loop panel',
+            },
+            lighting_or_damage_flags: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
           },
+          required: [
+            'recommended_status',
+            'category_counts',
+            'extra_items_found',
+            'ai_explanation',
+            'lighting_or_damage_flags',
+          ],
         },
       });
 
@@ -1796,7 +1844,7 @@ async function startServer() {
 
       res.json({
         ok: true,
-        engine: 'Gemini Multimodal Vision (gemini-4-hydrogen)',
+        engine: `Gemini Multimodal Vision (${modelUsed})`,
         analyzed_at: new Date().toISOString(),
         recommended_status: recommendedStatus,
         comparison_rows: comparisonRows,

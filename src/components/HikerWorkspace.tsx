@@ -177,6 +177,10 @@ export function HikerWorkspace({
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
   const [isAnalyzingDescentId, setIsAnalyzingDescentId] = useState<string | null>(null);
   const [descentError, setDescentError] = useState<string | null>(null);
+  const [lastDescentAttempt, setLastDescentAttempt] = useState<{
+    sessionId: string;
+    photoDataUrl: string;
+  } | null>(null);
   const [toastNotice, setToastNotice] = useState<string | null>(null);
 
   const checkinGalleryInputRef = useRef<HTMLInputElement | null>(null);
@@ -340,6 +344,10 @@ export function HikerWorkspace({
     targetSession: GroupVerificationSession,
     descentDataUrl: string
   ) => {
+    setLastDescentAttempt({
+      sessionId: targetSession.id,
+      photoDataUrl: descentDataUrl,
+    });
     setIsAnalyzingDescentId(targetSession.id);
     setDescentError(null);
 
@@ -1303,9 +1311,25 @@ export function HikerWorkspace({
                           )}
 
                           {descentError && (
-                            <p className="rounded-lg bg-[#FDF1EF] px-2.5 py-2 text-[11px] font-medium text-[#B34232]">
-                              {descentError}
-                            </p>
+                            <div className="space-y-2 rounded-xl border border-[#B34232]/25 bg-[#FDF1EF] px-3 py-2.5 text-[11px] font-medium text-[#B34232]">
+                              <p>{descentError}</p>
+                              {lastDescentAttempt &&
+                                lastDescentAttempt.sessionId === selectedHistorySession.id && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void processDescentImageForSession(
+                                        selectedHistorySession,
+                                        lastDescentAttempt.photoDataUrl
+                                      )
+                                    }
+                                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#1B3B2B] px-3 py-1.5 text-[11px] font-bold text-[#F8F9F5] transition hover:bg-[#142D20]"
+                                  >
+                                    <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                                    <span>Coba Analisis Ulang</span>
+                                  </button>
+                                )}
+                            </div>
                           )}
                         </div>
                       )}

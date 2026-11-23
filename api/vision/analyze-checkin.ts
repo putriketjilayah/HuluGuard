@@ -1,8 +1,8 @@
-import { ThinkingLevel, Type } from '@google/genai';
+import { Type } from '@google/genai';
 import crypto from 'node:crypto';
 import type { ExcludedReusableGear, ExpectedWasteEntry } from '../../src/types/prototype.ts';
 import {
-  GEMINI_VISION_MODEL,
+  generateGeminiVisionWithRetry,
   getConfiguredGeminiClient,
   mapGeminiErrorResponse,
   normalizeWasteCategoryServer,
@@ -55,8 +55,7 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
     .join('\n');
 
   try {
-    const response = await clientCheck.ai.models.generateContent({
-      model: GEMINI_VISION_MODEL,
+    const { response, modelUsed } = await generateGeminiVisionWithRetry(clientCheck.ai, {
       contents: {
         parts: [
           {
@@ -68,43 +67,39 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
           { text: promptText },
         ],
       },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            detected_waste_items: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  category: { type: Type.STRING },
-                  item_label: { type: Type.STRING },
-                  quantity: { type: Type.INTEGER },
-                  confidence: { type: Type.NUMBER },
-                  visual_notes: { type: Type.STRING },
-                },
-                required: ['category', 'item_label', 'quantity', 'confidence', 'visual_notes'],
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          detected_waste_items: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                category: { type: Type.STRING },
+                item_label: { type: Type.STRING },
+                quantity: { type: Type.INTEGER },
+                confidence: { type: Type.NUMBER },
+                visual_notes: { type: Type.STRING },
               },
+              required: ['category', 'item_label', 'quantity', 'confidence', 'visual_notes'],
             },
-            excluded_reusable_gear: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  item_name: { type: Type.STRING },
-                  quantity: { type: Type.INTEGER },
-                  confidence: { type: Type.NUMBER },
-                  reason: { type: Type.STRING },
-                },
-                required: ['item_name', 'quantity', 'confidence', 'reason'],
-              },
-            },
-            scene_summary: { type: Type.STRING },
           },
-          required: ['detected_waste_items', 'excluded_reusable_gear', 'scene_summary'],
+          excluded_reusable_gear: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                item_name: { type: Type.STRING },
+                quantity: { type: Type.INTEGER },
+                confidence: { type: Type.NUMBER },
+                reason: { type: Type.STRING },
+              },
+              required: ['item_name', 'quantity', 'confidence', 'reason'],
+            },
+          },
+          scene_summary: { type: Type.STRING },
         },
+        required: ['detected_waste_items', 'excluded_reusable_gear', 'scene_summary'],
       },
     });
 
@@ -149,7 +144,7 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
 
     sendJson(res, 200, {
       ok: true,
-      engine: 'Gemini Multimodal Vision (gemini-4-hydrogen)',
+      engine: `Gemini Multimodal Vision (${modelUsed})`,
       analyzed_at: new Date().toISOString(),
       expected_waste_list: expectedWasteList,
       excluded_reusable_gear: excludedGear,

@@ -1,8 +1,9 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, type GenerateContentResponse } from '@google/genai';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { WasteCategoryId } from '../src/types/prototype.ts';
 
 export const GEMINI_VISION_MODEL = 'gemini-4-hydrogen';
+export const GEMINI_VISION_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
 export const WASTE_CAT_ORDER: WasteCategoryId[] = [
   'plastic_bottle',
@@ -88,8 +89,63 @@ export function getConfiguredGeminiClient():
   }
   return {
     ok: true,
-    ai: new GoogleGenAI({ apiKey }),
+    ai: new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    }),
   };
+}
+
+export function isTransientVisionError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /503|UNAVAILABLE|high demand|500|INTERNAL|ECONNRESET|ETIMEDOUT|temporarily unavailable/i.test(
+    msg
+  );
+}
+
+export async function generateGeminiVisionWithRetry(
+  ai: GoogleGenAI,
+  params: {
+    contents: { parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> };
+    responseSchema: Record<string, unknown>;
+  }
+): Promise<{ response: GenerateContentResponse; modelUsed: string }> {
+  const attempts: Array<{ model: string; delayMs: number; useLowThinking: boolean }> = [
+    { model: GEMINI_VISION_MODEL, delayMs: 0, useLowThinking: true },
+    { model: GEMINI_VISION_MODEL, delayMs: 900, useLowThinking: true },
+    { model: GEMINI_VISION_FALLBACK_MODEL, delayMs: 400, useLowThinking: false },
+  ];
+
+  let lastError: unknown;
+  for (const step of attempts) {
+    if (step.delayMs > 0) {
+      await new Promise((r) => setTimeout(r, step.delayMs));
+    }
+    try {
+      const response = await ai.models.generateContent({
+        model: step.model,
+        contents: params.contents,
+        config: {
+          ...(step.useLowThinking
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          responseMimeType: 'application/json',
+          responseSchema: params.responseSchema,
+        },
+      });
+      return { response, modelUsed: step.model };
+    } catch (err) {
+      lastError = err;
+      if (!isTransientVisionError(err)) {
+        throw err;
+      }
+    }
+  }
+  throw lastError;
 }
 
 export function mapGeminiErrorResponse(err: unknown): { status: number; message: string } {
@@ -103,7 +159,14 @@ export function mapGeminiErrorResponse(err: unknown): { status: number; message:
   if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
     return {
       status: 429,
-      message: 'Kuota permintaan Gemini Vision API sedang penuh sementara.',
+      message: 'Kuota permintaan Gemini Vision API sedang penuh sementara. Coba lagi sebentar.',
+    };
+  }
+  if (isTransientVisionError(err)) {
+    return {
+      status: 503,
+      message:
+        'Server Gemini Vision sedang mengalami lonjakan trafik sementara (503). Tunggu beberapa detik lalu ketuk Coba Analisis Ulang.',
     };
   }
   if (/404|NOT_FOUND/i.test(msg)) {

@@ -1,4 +1,4 @@
-import { ThinkingLevel, Type } from '@google/genai';
+import { Type } from '@google/genai';
 import crypto from 'node:crypto';
 import type {
   DescentComparisonRow,
@@ -7,8 +7,8 @@ import type {
   WasteCategoryId,
 } from '../../src/types/prototype.ts';
 import {
-  GEMINI_VISION_MODEL,
   WASTE_CAT_ORDER,
+  generateGeminiVisionWithRetry,
   getConfiguredGeminiClient,
   mapGeminiErrorResponse,
   normalizeWasteCategoryServer,
@@ -97,56 +97,51 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
   parts.push({ text: promptText });
 
   try {
-    const response = await clientCheck.ai.models.generateContent({
-      model: GEMINI_VISION_MODEL,
+    const { response, modelUsed } = await generateGeminiVisionWithRetry(clientCheck.ai, {
       contents: { parts },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            recommended_status: { type: Type.STRING },
-            category_counts: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  category: { type: Type.STRING },
-                  descent_detected_qty: { type: Type.INTEGER },
-                  confidence: { type: Type.NUMBER },
-                  condition_notes: { type: Type.STRING },
-                },
-                required: ['category', 'descent_detected_qty', 'confidence', 'condition_notes'],
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          recommended_status: { type: Type.STRING },
+          category_counts: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                category: { type: Type.STRING },
+                descent_detected_qty: { type: Type.INTEGER },
+                confidence: { type: Type.NUMBER },
+                condition_notes: { type: Type.STRING },
               },
-            },
-            extra_items_found: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  category: { type: Type.STRING },
-                  item_label: { type: Type.STRING },
-                  quantity: { type: Type.INTEGER },
-                  notes: { type: Type.STRING },
-                },
-                required: ['category', 'item_label', 'quantity', 'notes'],
-              },
-            },
-            ai_explanation: { type: Type.STRING },
-            lighting_or_damage_flags: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
+              required: ['category', 'descent_detected_qty', 'confidence', 'condition_notes'],
             },
           },
-          required: [
-            'recommended_status',
-            'category_counts',
-            'extra_items_found',
-            'ai_explanation',
-            'lighting_or_damage_flags',
-          ],
+          extra_items_found: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                category: { type: Type.STRING },
+                item_label: { type: Type.STRING },
+                quantity: { type: Type.INTEGER },
+                notes: { type: Type.STRING },
+              },
+              required: ['category', 'item_label', 'quantity', 'notes'],
+            },
+          },
+          ai_explanation: { type: Type.STRING },
+          lighting_or_damage_flags: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
         },
+        required: [
+          'recommended_status',
+          'category_counts',
+          'extra_items_found',
+          'ai_explanation',
+          'lighting_or_damage_flags',
+        ],
       },
     });
 
@@ -230,7 +225,7 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
 
     sendJson(res, 200, {
       ok: true,
-      engine: 'Gemini Multimodal Vision (gemini-4-hydrogen)',
+      engine: `Gemini Multimodal Vision (${modelUsed})`,
       analyzed_at: new Date().toISOString(),
       recommended_status: recommendedStatus,
       comparison_rows: comparisonRows,

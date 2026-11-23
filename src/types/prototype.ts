@@ -30,6 +30,7 @@ export interface PrototypeAuthSession {
   hiker_id?: string;
   display_name: string;
   email: string;
+  bio?: string;
   phone?: string;
   city?: string;
   emergency_contact?: string;
@@ -47,6 +48,7 @@ export interface PrototypeRegisteredUser {
   name: string;
   email: string;
   password: string;
+  bio?: string;
   phone?: string;
   city?: string;
   emergency_contact?: string;

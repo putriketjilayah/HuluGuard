@@ -80,7 +80,7 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
       : '(Daftar target kosong: setiap sampah yang dibawa turun dihitung sebagai sampah ekstra / Plus-One)',
     `Total target per kategori: plastic_bottle=${expectedByCat.plastic_bottle}, food_wrapper=${expectedByCat.food_wrapper}, metal_can=${expectedByCat.metal_can}, other_waste=${expectedByCat.other_waste}.`,
     'Instruksi analisis visual:',
-    '1. Hitung jumlah total kemasan/sampah pada seluruh FOTO DESCENT untuk TEPAT 4 kategori: "plastic_bottle" (Botol), "food_wrapper" (Bungkus), "metal_can" (Kaleng), "other_waste" (Sampah seperti styrofoam, sendok plastik sekali pakai, tisu).',
+    '1. Hitung jumlah total kemasan/sampah pada seluruh FOTO DESCENT untuk TEPAT 4 kategori: "plastic_bottle" (Botol Plastik & Botol Kaca seperti botol minuman/kecap/saus), "food_wrapper" (Bungkus/Sachet), "metal_can" (Kaleng), "other_waste" (Sampah seperti styrofoam, sendok plastik sekali pakai, tisu).',
     '2. PENTING: Kemasan bekas pendakian sering kali sudah GEPENG (diremas), TERLIPAT, PENYOK, SOBEK, atau KOTOR/BERLUMPUR. Tetap kenali dengan akurat sebagai item sampah yang sah.',
     '3. Abaikan perlengkapan pakai ulang (tumbler, kotak makan, nesting, kompor) jika ikut terlihat di foto descent.',
     '4. Tentukan recommended_status secara objektif ("Match", "Review", atau "Plus-One").',

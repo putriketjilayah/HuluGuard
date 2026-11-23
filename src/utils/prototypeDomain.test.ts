@@ -21,11 +21,14 @@ import {
 import {
   DEMO_PROTOTYPE_ACCOUNTS,
   resolveLocalPrototypeAuth,
+  updateLocalPrototypeProfile,
 } from '../storage/prototypeOfflineStore.ts';
 
 test('normalizeCategoryId maps raw category strings strictly to the 4 mandatory categories', () => {
   assert.equal(normalizeCategoryId('plastic_bottle'), 'plastic_bottle');
   assert.equal(normalizeCategoryId('Botol Plastik Mineral'), 'plastic_bottle');
+  assert.equal(normalizeCategoryId('Botol Kaca Kecap'), 'plastic_bottle');
+  assert.equal(normalizeCategoryId('glass bottle syrup'), 'plastic_bottle');
   assert.equal(normalizeCategoryId('food_wrapper'), 'food_wrapper');
   assert.equal(normalizeCategoryId('Bungkus Mi Instan'), 'food_wrapper');
   assert.equal(normalizeCategoryId('metal_can'), 'metal_can');
@@ -258,4 +261,12 @@ test('resolveLocalPrototypeAuth auto-registers unknown login, supports signup wi
   });
   assert.equal(demoHiker.email, DEMO_PROTOTYPE_ACCOUNTS.PENDAKI.email);
   assert.equal(demoHiker.display_name, DEMO_PROTOTYPE_ACCOUNTS.PENDAKI.name);
+
+  // 4. Profile update persists bio & emergency contact cleanly
+  const updated = await updateLocalPrototypeProfile(demoHiker, {
+    bio: 'Pendaki tektok siap bawa turun semua sampah',
+    emergency_contact: 'Ibu Sari · 081299988877',
+  });
+  assert.equal(updated.bio, 'Pendaki tektok siap bawa turun semua sampah');
+  assert.equal(updated.emergency_contact, 'Ibu Sari · 081299988877');
 });

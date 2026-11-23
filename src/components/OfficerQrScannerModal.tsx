@@ -5,7 +5,7 @@ import type { GroupVerificationSession } from '../types/prototype';
 interface OfficerQrScannerModalProps {
   pendingSessions: GroupVerificationSession[];
   onClose: () => void;
-  onDetectedInput: (rawCodeOrPayload: string) => void;
+  onDetectedInput: (rawCodeOrPayload: string) => { ok: boolean; message?: string };
 }
 
 interface BarcodeDetectorLike {
@@ -19,10 +19,16 @@ export function OfficerQrScannerModal({
 }: OfficerQrScannerModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const onDetectedRef = useRef(onDetectedInput);
   const [cameraReady, setCameraReady] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [detectorSupported, setDetectorSupported] = useState(true);
   const [manualCode, setManualCode] = useState('');
+  const [lookupError, setLookupError] = useState<string | null>(null);
+
+  useEffect(() => {
+    onDetectedRef.current = onDetectedInput;
+  }, [onDetectedInput]);
 
   useEffect(() => {
     let active = true;
@@ -70,9 +76,13 @@ export function OfficerQrScannerModal({
               const raw = codes.find((c) => typeof c.rawValue === 'string' && c.rawValue.trim())
                 ?.rawValue;
               if (raw && active) {
-                active = false;
-                if (scanTimer) clearInterval(scanTimer);
-                onDetectedInput(raw.trim());
+                const res = onDetectedRef.current(raw.trim());
+                if (res.ok) {
+                  active = false;
+                  if (scanTimer) clearInterval(scanTimer);
+                } else if (res.message) {
+                  setLookupError(res.message);
+                }
               }
             })
             .catch(() => {});
@@ -96,7 +106,17 @@ export function OfficerQrScannerModal({
         streamRef.current = null;
       }
     };
-  }, [onDetectedInput]);
+  }, []);
+
+  const submitManualCode = (rawInput: string) => {
+    setLookupError(null);
+    const trimmed = rawInput.trim();
+    if (!trimmed) return;
+    const res = onDetectedRef.current(trimmed);
+    if (!res.ok) {
+      setLookupError(res.message ?? `Kode "${trimmed}" tidak ditemukan.`);
+    }
+  };
 
   return (
     <div
@@ -162,7 +182,7 @@ export function OfficerQrScannerModal({
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              if (manualCode.trim()) onDetectedInput(manualCode.trim());
+              submitManualCode(manualCode);
             }}
             className="space-y-2 rounded-2xl border border-[#DCE3D6] bg-white p-3"
           >
@@ -173,7 +193,10 @@ export function OfficerQrScannerModal({
               <input
                 type="text"
                 value={manualCode}
-                onChange={(e) => setManualCode(e.target.value)}
+                onChange={(e) => {
+                  setManualCode(e.target.value);
+                  if (lookupError) setLookupError(null);
+                }}
                 placeholder="Contoh: HG-NAIK-7K2M / HG-TURUN-4X9P / HGR-..."
                 className="min-h-[42px] flex-1 rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] px-3 font-mono text-xs text-[#1B3B2B] focus:border-[#1B3B2B] focus:bg-white focus:outline-none"
               />
@@ -185,6 +208,11 @@ export function OfficerQrScannerModal({
                 Buka
               </button>
             </div>
+            {lookupError && (
+              <p className="rounded-xl border border-[#B34232]/25 bg-[#FDF1EF] px-2.5 py-2 text-[11px] font-medium text-[#B34232]">
+                {lookupError}
+              </p>
+            )}
           </form>
 
           {/* Quick Active Sessions Picker */}

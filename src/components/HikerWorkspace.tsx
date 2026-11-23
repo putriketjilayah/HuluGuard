@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -76,6 +76,7 @@ interface HikerWorkspaceProps {
   onAddNotification: (notif: PrototypeNotification) => Promise<void>;
   onUpdateProfile: (updates: {
     display_name?: string;
+    bio?: string;
     phone?: string;
     city?: string;
     emergency_contact?: string;
@@ -117,14 +118,17 @@ function getStageLabel(
   tone: string;
 } {
   if (stage === 'ACTIVE_HIKING') {
-    return { text: 'Aktif Mendaki (Terverifikasi Petugas)', tone: 'bg-[#C8E3A6] text-[#1B3B2B]' };
+    return {
+      text: 'Terverifikasi Naik · Sedang Mendaki',
+      tone: 'bg-[#C8E3A6] text-[#1B3B2B]',
+    };
   }
   if (stage === 'QR_CHECKIN_ISSUED') {
-    return { text: 'QR Check-in Siap', tone: 'bg-[#E8F0E4] text-[#1B3B2B]' };
+    return { text: 'Menunggu Cek Naik · QR Siap', tone: 'bg-[#E8F0E4] text-[#1B3B2B]' };
   }
   if (stage === 'DESCENT_ANALYZED') {
     return {
-      text: `QR Turun: ${finalStatus} (Menunggu Petugas)`,
+      text: `Menunggu Verifikasi Turun · ${finalStatus}`,
       tone:
         finalStatus === 'Review'
           ? 'bg-[#FDF1EF] text-[#B34232]'
@@ -227,20 +231,119 @@ export function HikerWorkspace({
   } | null>(null);
   const [toastNotice, setToastNotice] = useState<string | null>(null);
 
-  // Pengaturan Tab State
+  // Profil & Pengaturan Tab State
   const [editDisplayName, setEditDisplayName] = useState(authSession.display_name);
+  const [editBio, setEditBio] = useState(authSession.bio ?? '');
   const [editPhone, setEditPhone] = useState(authSession.phone ?? '');
   const [editCity, setEditCity] = useState(authSession.city ?? '');
   const [editEmergencyContact, setEditEmergencyContact] = useState(
     authSession.emergency_contact ?? ''
   );
   const [settingsSavedMsg, setSettingsSavedMsg] = useState<string | null>(null);
+  const [profileBioSavedMsg, setProfileBioSavedMsg] = useState<string | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [isDeletingAccount, setIsDeletingAccount] = useState(false);
 
   const checkinGalleryInputRef = useRef<HTMLInputElement | null>(null);
   const descentGalleryInputRef = useRef<HTMLInputElement | null>(null);
   const descentTargetIdRef = useRef<string | null>(null);
+  const isRestoringHistoryRef = useRef(false);
+  const lastHistoryKeyRef = useRef<string>('');
+
+  useEffect(() => {
+    setEditDisplayName(authSession.display_name);
+    setEditBio(authSession.bio ?? '');
+    setEditPhone(authSession.phone ?? '');
+    setEditCity(authSession.city ?? '');
+    setEditEmergencyContact(authSession.emergency_contact ?? '');
+  }, [authSession]);
+
+  // Browser back-button (popstate) management for mobile & desktop
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const initialSnap = {
+      hgRole: 'PENDAKI' as const,
+      tab: 'dashboard' as HikerBottomTab,
+      doc: false,
+      docStep: 1 as DocumentationStep,
+      historyId: null as string | null,
+      cameraMode: null as 'checkin' | 'descent' | null,
+      cameraSessionId: null as string | null,
+      notif: false,
+    };
+    lastHistoryKeyRef.current = JSON.stringify(initialSnap);
+    window.history.replaceState(initialSnap, '');
+
+    const onPopState = (event: PopStateEvent) => {
+      const st = event.state as Partial<typeof initialSnap> | null;
+      isRestoringHistoryRef.current = true;
+      if (st && st.hgRole === 'PENDAKI') {
+        const nextSnap = {
+          hgRole: 'PENDAKI' as const,
+          tab: st.tab ?? 'dashboard',
+          doc: Boolean(st.doc),
+          docStep: (st.docStep ?? 1) as DocumentationStep,
+          historyId: st.historyId ?? null,
+          cameraMode: st.cameraMode ?? null,
+          cameraSessionId: st.cameraSessionId ?? null,
+          notif: Boolean(st.notif),
+        };
+        lastHistoryKeyRef.current = JSON.stringify(nextSnap);
+        setActiveTab(nextSnap.tab);
+        setInDocumentationFlow(nextSnap.doc);
+        setDocStep(nextSnap.docStep);
+        setSelectedHistoryId(nextSnap.historyId);
+        setShowNotificationsDrawer(nextSnap.notif);
+        setCameraContext(
+          nextSnap.cameraMode === 'checkin'
+            ? { mode: 'checkin' }
+            : nextSnap.cameraMode === 'descent' && nextSnap.cameraSessionId
+            ? { mode: 'descent', sessionId: nextSnap.cameraSessionId }
+            : null
+        );
+      } else {
+        lastHistoryKeyRef.current = JSON.stringify(initialSnap);
+        setCameraContext(null);
+        setShowNotificationsDrawer(false);
+        setInDocumentationFlow(false);
+        setSelectedHistoryId(null);
+        setActiveTab('dashboard');
+        window.history.pushState(initialSnap, '');
+      }
+      setTimeout(() => {
+        isRestoringHistoryRef.current = false;
+      }, 0);
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || isRestoringHistoryRef.current) return;
+    const snap = {
+      hgRole: 'PENDAKI' as const,
+      tab: activeTab,
+      doc: inDocumentationFlow,
+      docStep,
+      historyId: selectedHistoryId,
+      cameraMode: cameraContext?.mode ?? null,
+      cameraSessionId: cameraContext?.mode === 'descent' ? cameraContext.sessionId : null,
+      notif: showNotificationsDrawer,
+    };
+    const key = JSON.stringify(snap);
+    if (key !== lastHistoryKeyRef.current) {
+      lastHistoryKeyRef.current = key;
+      window.history.pushState(snap, '');
+    }
+  }, [
+    activeTab,
+    inDocumentationFlow,
+    docStep,
+    selectedHistoryId,
+    cameraContext,
+    showNotificationsDrawer,
+  ]);
 
   const hikerUniqueId = authSession.hiker_id ?? generateHikerUniqueId();
 
@@ -971,7 +1074,7 @@ export function HikerWorkspace({
                 <div>
                   <h2 className="text-lg font-bold text-[#1B3B2B]">Tinjau deteksi barang</h2>
                   <p className="text-xs text-[#5C6F63]">
-                    {checkinPhotoUrls.length} foto dianalisis ke 4 kategori sampah; wadah pakai ulang otomatis dikecualikan.
+                    {checkinPhotoUrls.length} foto dikelompokkan (termasuk botol plastik &amp; kaca); perlengkapan pakai ulang dikecualikan.
                   </p>
                 </div>
                 {checkinPhotoUrls.length > 0 && (
@@ -985,7 +1088,7 @@ export function HikerWorkspace({
                       className={`h-3 w-3 ${isAnalyzingCheckin ? 'animate-spin' : ''}`}
                       aria-hidden="true"
                     />
-                    <span>Ulang AI</span>
+                    <span>Periksa Ulang</span>
                   </button>
                 )}
               </div>
@@ -1012,9 +1115,9 @@ export function HikerWorkspace({
                 <div className="flex items-center gap-3 rounded-2xl border border-[#DCE3D6] bg-[#E8F0E4] p-3.5 text-xs text-[#1B3B2B]">
                   <Loader2 className="h-5 w-5 shrink-0 animate-spin" aria-hidden="true" />
                   <div>
-                    <p className="font-bold">Menganalisis {checkinPhotoUrls.length} foto...</p>
+                    <p className="font-bold">Memeriksa {checkinPhotoUrls.length} foto bawaan...</p>
                     <p className="text-[11px] text-[#5C6F63]">
-                      Mengelompokkan Botol, Bungkus, Kaleng, dan Sampah serta mengecualikan wadah pakai ulang.
+                      Mengelompokkan Botol Plastik/Kaca, Bungkus/Sachet, Kaleng, dan Sampah Lainnya serta mengecualikan wadah pakai ulang.
                     </p>
                   </div>
                 </div>
@@ -1027,7 +1130,7 @@ export function HikerWorkspace({
                 >
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                   <div>
-                    <p className="font-bold">Analisis Foto Memerlukan Perhatian</p>
+                    <p className="font-bold">Pemeriksaan Foto Memerlukan Perhatian</p>
                     <p className="mt-0.5">{checkinError}</p>
                     <p className="mt-1 text-[11px] text-[#5C6F63]">
                       Kamu tetap bisa menambahkan atau mengoreksi item secara manual di bawah.
@@ -1036,22 +1139,48 @@ export function HikerWorkspace({
                 </div>
               )}
 
-              {/* 4-Category Summary (Always synced with item list) */}
-              <div className="grid grid-cols-4 gap-1.5">
-                {WASTE_CATEGORIES.map((cat) => (
-                  <div
-                    key={cat}
-                    className="rounded-xl border border-[#DCE3D6] bg-white px-2 py-2 text-center"
-                  >
-                    <p className="truncate text-[10px] font-medium text-[#5C6F63]">
-                      {WASTE_CATEGORY_META[cat].shortLabel}
+              {/* Dynamic Proportional Category Pills (No 4-box grid) */}
+              {(() => {
+                const activeCats = WASTE_CATEGORIES.filter((cat) => expectedTotalsByCat[cat] > 0);
+                const excludedQty = excludedReusableGear.reduce(
+                  (sum, g) => sum + Math.max(0, g.quantity),
+                  0
+                );
+                return (
+                  <div className="rounded-2xl border border-[#DCE3D6] bg-white p-3 space-y-2">
+                    <p className="text-[11px] font-bold text-[#5C6F63]">
+                      Ringkasan Kategori Terdeteksi
                     </p>
-                    <p className="font-mono text-base font-bold text-[#1B3B2B] tabular-nums">
-                      {expectedTotalsByCat[cat]}
-                    </p>
+                    {activeCats.length === 0 && excludedQty === 0 ? (
+                      <p className="text-xs text-[#5C6F63]">
+                        Belum ada kategori terdeteksi. Tambah item di bawah jika diperlukan.
+                      </p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {activeCats.map((cat) => (
+                          <span
+                            key={cat}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE3D6] bg-[#F8F9F5] px-3 py-1 text-xs font-semibold text-[#1B3B2B]"
+                          >
+                            <span>{WASTE_CATEGORY_META[cat].shortLabel}</span>
+                            <span className="rounded-full bg-[#1B3B2B] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#F8F9F5] tabular-nums">
+                              ×{expectedTotalsByCat[cat]}
+                            </span>
+                          </span>
+                        ))}
+                        {excludedQty > 0 && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#C8E3A6] bg-[#E8F0E4] px-3 py-1 text-xs font-semibold text-[#1B3B2B]">
+                            <span>Pakai Ulang Dikecualikan</span>
+                            <span className="rounded-full bg-[#C8E3A6] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#1B3B2B] tabular-nums">
+                              ×{excludedQty}
+                            </span>
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
-                ))}
-              </div>
+                );
+              })()}
 
               {/* Expected Waste Items List with (+/-), NO kg weights */}
               <div className="space-y-2">
@@ -1213,10 +1342,6 @@ export function HikerWorkspace({
               </div>
             </div>
           )}
-
-          <footer className="mt-4 pt-2 text-center text-[10px] text-[#5C6F63]">
-            Active Engine: Gemini Multimodal Vision · Edge YOLOv11n: Scheduled for Final Day
-          </footer>
         </div>
       </div>
     );
@@ -1512,7 +1637,7 @@ export function HikerWorkspace({
                     setActiveTab('riwayat');
                     setSelectedHistoryId(activeInProgressHike.id);
                   }}
-                  className="flex w-full items-center justify-between rounded-2xl border border-[#C8E3A6] bg-[#E8F0E4] p-3 text-left"
+                  className="flex w-full items-center justify-between rounded-2xl border border-[#C8E3A6] bg-[#E8F0E4] p-3 text-left transition hover:border-[#1B3B2B]"
                 >
                   <div className="min-w-0">
                     <p className="text-xs font-bold text-[#1B3B2B]">
@@ -1523,7 +1648,10 @@ export function HikerWorkspace({
                         activeInProgressHike.expedition_stage,
                         activeInProgressHike.final_status
                       ).text}{' '}
-                      · Ketuk untuk QR &amp; Lapor Turun
+                      ·{' '}
+                      {activeInProgressHike.expedition_stage === 'DESCENT_ANALYZED'
+                        ? 'Ketuk untuk lihat QR Turun'
+                        : 'Ketuk untuk Upload Foto Sampah Turun'}
                     </p>
                   </div>
                   <ChevronRight className="h-4 w-4 shrink-0 text-[#1B3B2B]" aria-hidden="true" />
@@ -1681,16 +1809,25 @@ export function HikerWorkspace({
                       />
                     )}
 
-                    {/* Descent Reporting Section (Never blocked by check-in verification status) */}
+                    {/* Descent Reporting Section (Always active even after Check-in ACC by Officer) */}
                     {!selectedHistorySession.is_sample &&
                       selectedHistorySession.expedition_stage !== 'CLEARED' && (
-                        <div className="space-y-2.5 rounded-2xl border border-[#1B3B2B]/15 bg-[#E8F0E4]/65 p-3.5">
+                        <div className="space-y-2.5 rounded-2xl border border-[#1B3B2B]/20 bg-[#E8F0E4]/75 p-3.5">
                           <div>
-                            <p className="text-xs font-bold text-[#1B3B2B]">
-                              Turun Gunung? Laporkan Sampah Turun
-                            </p>
-                            <p className="text-[11px] text-[#5C6F63]">
-                              Unggah 1 atau beberapa foto sampah turun. Sistem membandingkan otomatis dengan catatan Sebelum Mendaki di atas.
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="text-xs font-bold text-[#1B3B2B]">
+                                {selectedHistorySession.expedition_stage === 'DESCENT_ANALYZED'
+                                  ? 'Perbarui Foto Sampah Turun (Opsional)'
+                                  : 'Turun Gunung? Upload Foto Sampah Turun'}
+                              </p>
+                              {selectedHistorySession.checkin_verified_at && (
+                                <span className="rounded-full bg-[#C8E3A6] px-2 py-0.5 text-[10px] font-bold text-[#1B3B2B]">
+                                  Check-in Terverifikasi ✓
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 text-[11px] text-[#5C6F63]">
+                              Unggah 1 atau beberapa foto sampah turun. Sistem otomatis membandingkan dengan barang bawaan saat Check-in.
                             </p>
                           </div>
 
@@ -1736,7 +1873,7 @@ export function HikerWorkspace({
                                     stagedDescentBySession[selectedHistorySession.id] ?? []
                                   )
                                 }
-                                className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-[#1B3B2B] px-3 text-xs font-bold text-[#F8F9F5]"
+                                className="inline-flex min-h-[44px] w-full cursor-pointer touch-manipulation items-center justify-center gap-2 rounded-xl bg-[#1B3B2B] px-3 text-xs font-bold text-[#F8F9F5]"
                               >
                                 <Award className="h-4 w-4" aria-hidden="true" />
                                 <span>
@@ -1763,10 +1900,10 @@ export function HikerWorkspace({
                                     sessionId: selectedHistorySession.id,
                                   })
                                 }
-                                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-[#1B3B2B] px-3 py-2 text-xs font-bold text-[#F8F9F5]"
+                                className="inline-flex min-h-[44px] cursor-pointer touch-manipulation items-center justify-center gap-1.5 rounded-xl bg-[#1B3B2B] px-3 py-2 text-xs font-bold text-[#F8F9F5] hover:bg-[#142D20]"
                               >
                                 <Camera className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>Foto Sampah Turun</span>
+                                <span>Upload Foto Turun</span>
                               </button>
                               <button
                                 type="button"
@@ -1774,7 +1911,7 @@ export function HikerWorkspace({
                                   descentTargetIdRef.current = selectedHistorySession.id;
                                   descentGalleryInputRef.current?.click();
                                 }}
-                                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-[#DCE3D6] bg-white px-3 py-2 text-xs font-bold text-[#1B3B2B]"
+                                className="inline-flex min-h-[44px] cursor-pointer touch-manipulation items-center justify-center gap-1.5 rounded-xl border border-[#DCE3D6] bg-white px-3 py-2 text-xs font-bold text-[#1B3B2B] hover:bg-[#F8F9F5]"
                               >
                                 <ImageIcon className="h-3.5 w-3.5" aria-hidden="true" />
                                 <span>Dari Galeri</span>
@@ -1798,7 +1935,7 @@ export function HikerWorkspace({
                                     className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#1B3B2B] px-3 py-1.5 text-[11px] font-bold text-[#F8F9F5] transition hover:bg-[#142D20]"
                                   >
                                     <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                                    <span>Coba Analisis Ulang</span>
+                                    <span>Periksa Ulang</span>
                                   </button>
                                 )}
                             </div>
@@ -2109,11 +2246,16 @@ export function HikerWorkspace({
                   <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#1B3B2B] text-base font-bold text-[#C8E3A6]">
                     {authSession.display_name.slice(0, 2).toUpperCase()}
                   </div>
-                  <div>
-                    <p className="text-base font-bold text-[#1B3B2B]">
+                  <div className="min-w-0">
+                    <p className="truncate text-base font-bold text-[#1B3B2B]">
                       {authSession.display_name}
                     </p>
-                    <p className="text-xs text-[#5C6F63]">{authSession.email}</p>
+                    <p className="truncate text-xs text-[#5C6F63]">{authSession.email}</p>
+                    {authSession.bio && (
+                      <p className="mt-1 text-xs italic text-[#1B3B2B]/85">
+                        “{authSession.bio}”
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -2135,11 +2277,12 @@ export function HikerWorkspace({
                   </div>
                 </div>
 
-                {(authSession.phone || authSession.city || authSession.emergency_contact) && (
+                {(authSession.phone || authSession.city) && (
                   <div className="space-y-1 border-t border-[#EEF2EB] pt-2.5 text-xs text-[#5C6F63]">
                     {authSession.phone && (
                       <p>
-                        HP: <span className="font-semibold text-[#1B3B2B]">{authSession.phone}</span>
+                        No. HP:{' '}
+                        <span className="font-semibold text-[#1B3B2B]">{authSession.phone}</span>
                       </p>
                     )}
                     {authSession.city && (
@@ -2148,30 +2291,84 @@ export function HikerWorkspace({
                         <span className="font-semibold text-[#1B3B2B]">{authSession.city}</span>
                       </p>
                     )}
-                    {authSession.emergency_contact && (
-                      <p>
-                        Kontak Darurat:{' '}
-                        <span className="font-semibold text-[#1B3B2B]">
-                          {authSession.emergency_contact}
-                        </span>
-                      </p>
-                    )}
                   </div>
                 )}
               </div>
 
-              {/* AI Technical Transparency Card */}
-              <div className="rounded-2xl border border-[#DCE3D6] bg-white p-3.5 text-xs text-[#5C6F63]">
-                <p className="font-bold text-[#1B3B2B]">Transparansi Mesin AI</p>
-                <p className="mt-1 leading-relaxed">
-                  Deteksi item &amp; pencocokan visual saat ini dijalankan penuh oleh{' '}
-                  <span className="font-semibold text-[#1B3B2B]">
-                    Gemini Multimodal Vision API (Semifinal Prototype)
+              {/* Bio / Status Pendaki & Kontak Darurat (Editable & Personal) */}
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await onUpdateProfile({
+                    bio: editBio,
+                    emergency_contact: editEmergencyContact,
+                  });
+                  setProfileBioSavedMsg('Bio & kontak darurat pendaki tersimpan.');
+                  setTimeout(() => setProfileBioSavedMsg(null), 2400);
+                }}
+                className="rounded-2xl border border-[#DCE3D6] bg-white p-4 space-y-3"
+              >
+                <div>
+                  <p className="text-xs font-bold text-[#1B3B2B]">
+                    Bio / Status Singkat Pendaki
+                  </p>
+                  <p className="text-[11px] text-[#5C6F63]">
+                    Tulis kutipan pendakian, gunung favorit, atau kesiapan mendaki bersih
+                  </p>
+                </div>
+
+                <textarea
+                  rows={2}
+                  maxLength={180}
+                  value={editBio}
+                  onChange={(e) => setEditBio(e.target.value)}
+                  placeholder="Contoh: Bawa turun semua sampah · Favorit jalur Merbabu & Prau"
+                  className="w-full resize-none rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] p-3 text-xs text-[#1B3B2B] focus:border-[#1B3B2B] focus:bg-white focus:outline-none"
+                />
+
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    'Siap mendaki bersih',
+                    'Bawa turun 100% sampah',
+                    'Relawan Plus-One',
+                  ].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setEditBio(preset)}
+                      className="rounded-full border border-[#DCE3D6] bg-[#F8F9F5] px-2.5 py-1 text-[10px] font-semibold text-[#1B3B2B] hover:bg-[#E8F0E4]"
+                    >
+                      + {preset}
+                    </button>
+                  ))}
+                </div>
+
+                <label className="block space-y-1 border-t border-[#EEF2EB] pt-2.5">
+                  <span className="text-[11px] font-bold text-[#1B3B2B]">
+                    Kontak Darurat Keluarga (Keselamatan Jalur)
                   </span>
-                  . Integrasi model offline{' '}
-                  <span className="font-semibold text-[#1B3B2B]">Edge YOLOv11n</span> dijadwalkan untuk tahap Final Day.
-                </p>
-              </div>
+                  <input
+                    type="text"
+                    value={editEmergencyContact}
+                    onChange={(e) => setEditEmergencyContact(e.target.value)}
+                    placeholder="Contoh: Ibu Rina · 0812-3456-7890"
+                    className="min-h-[40px] w-full rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] px-3 text-xs text-[#1B3B2B] focus:border-[#1B3B2B] focus:bg-white focus:outline-none"
+                  />
+                </label>
+
+                {profileBioSavedMsg && (
+                  <p className="rounded-xl bg-[#E8F0E4] px-3 py-2 text-xs font-semibold text-[#1B3B2B]">
+                    {profileBioSavedMsg}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  className="inline-flex min-h-[40px] w-full items-center justify-center rounded-xl bg-[#1B3B2B] px-4 text-xs font-bold text-[#F8F9F5] hover:bg-[#142D20]"
+                >
+                  Simpan Bio &amp; Kontak Darurat
+                </button>
+              </form>
 
               <button
                 type="button"

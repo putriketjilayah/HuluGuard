@@ -26,15 +26,15 @@ export interface WasteCategoryMeta {
 export const WASTE_CATEGORY_META: Record<WasteCategoryId, WasteCategoryMeta> = {
   plastic_bottle: {
     id: 'plastic_bottle',
-    shortLabel: 'Botol',
-    label: 'Botol Plastik',
-    examples: 'Botol air mineral, minuman isotonik, botol plastik sekali pakai',
+    shortLabel: 'Botol Plastik/Kaca',
+    label: 'Botol Plastik & Kaca',
+    examples: 'Botol air mineral plastik, botol minuman kaca, botol kecap/saus kaca, botol sirup',
     chartColor: '#263F35',
   },
   food_wrapper: {
     id: 'food_wrapper',
-    shortLabel: 'Bungkus',
-    label: 'Bungkus Makanan',
+    shortLabel: 'Bungkus/Sachet',
+    label: 'Bungkus Makanan & Sachet',
     examples: 'Bungkus makanan, mi instan, sachet, plastik kemasan / alas makanan',
     chartColor: '#8C623D',
   },
@@ -47,7 +47,7 @@ export const WASTE_CATEGORY_META: Record<WasteCategoryId, WasteCategoryMeta> = {
   },
   other_waste: {
     id: 'other_waste',
-    shortLabel: 'Sampah',
+    shortLabel: 'Sampah Lainnya',
     label: 'Sampah Lainnya',
     examples: 'Wadah styrofoam, sendok/garpu plastik sekali pakai, tisu bekas, sampah lainnya',
     chartColor: '#4A5859',
@@ -56,7 +56,16 @@ export const WASTE_CATEGORY_META: Record<WasteCategoryId, WasteCategoryMeta> = {
 
 export function normalizeCategoryId(raw: string): WasteCategoryId {
   const clean = raw.trim().toLowerCase();
-  if (clean === 'plastic_bottle' || clean.includes('botol') || clean.includes('bottle')) {
+  if (
+    clean === 'plastic_bottle' ||
+    clean.includes('botol') ||
+    clean.includes('bottle') ||
+    clean.includes('kaca') ||
+    clean.includes('glass') ||
+    clean.includes('beling') ||
+    clean.includes('sirup') ||
+    clean.includes('kecap')
+  ) {
     return 'plastic_bottle';
   }
   if (

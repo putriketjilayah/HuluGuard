@@ -428,17 +428,14 @@ export function PrototypeLoginScreen({ onLoginSuccess }: PrototypeLoginScreenPro
           </section>
         </div>
 
-        {/* Bottom Footer Caption + Transparent AI Note */}
-        <footer className="mt-6 space-y-2 border-t border-[#E3E7DE] pt-3.5 text-center">
+        {/* Bottom Footer Caption */}
+        <footer className="mt-6 border-t border-[#E3E7DE] pt-3.5 text-center">
           <div>
             <p className="text-xs font-bold text-[#1B3B2B]">Bawa turun sampahmu.</p>
             <p className="text-[11px] text-[#5C6F63]">
               Foto barangmu. Kenali sampahmu. Jaga gunungmu.
             </p>
           </div>
-          <p className="font-mono text-[10px] text-[#5C6F63]">
-            AI Aktif: Gemini Multimodal Vision · Edge YOLOv11n: Final Day
-          </p>
         </footer>
       </div>
     </div>

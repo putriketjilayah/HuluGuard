@@ -26,6 +26,14 @@ import type {
 } from './types/prototype';
 import { SAMPLE_PROTOTYPE_SESSIONS } from './utils/prototypeDomain';
 
+const STAGE_ORDER: Record<string, number> = {
+  DRAFT_CHECKIN: 0,
+  QR_CHECKIN_ISSUED: 1,
+  ACTIVE_HIKING: 2,
+  DESCENT_ANALYZED: 3,
+  CLEARED: 4,
+};
+
 function mergeSessionLists(
   incoming: GroupVerificationSession[],
   existing: GroupVerificationSession[]
@@ -36,17 +44,34 @@ function mergeSessionLists(
   }
   for (const s of incoming) {
     const prev = byId.get(s.id);
-    if (prev && !s.checkin_photo_url && prev.checkin_photo_url) {
-      byId.set(s.id, {
-        ...s,
-        checkin_photo_url: prev.checkin_photo_url,
-        checkin_photo_urls: s.checkin_photo_urls ?? prev.checkin_photo_urls,
-        descent_photo_url: s.descent_photo_url ?? prev.descent_photo_url,
-        descent_photo_urls: s.descent_photo_urls ?? prev.descent_photo_urls,
-      });
-    } else {
+    if (!prev) {
       byId.set(s.id, s);
+      continue;
     }
+    const prevRank = STAGE_ORDER[prev.expedition_stage ?? 'DRAFT_CHECKIN'] ?? 0;
+    const nextRank = STAGE_ORDER[s.expedition_stage ?? 'DRAFT_CHECKIN'] ?? 0;
+    const chooseIncoming =
+      nextRank > prevRank ||
+      (nextRank === prevRank && s.verified_at.localeCompare(prev.verified_at) >= 0);
+
+    const winner = chooseIncoming ? s : prev;
+    const loser = chooseIncoming ? prev : s;
+
+    byId.set(s.id, {
+      ...winner,
+      checkin_photo_url: winner.checkin_photo_url ?? loser.checkin_photo_url ?? null,
+      checkin_photo_urls:
+        winner.checkin_photo_urls && winner.checkin_photo_urls.length > 0
+          ? winner.checkin_photo_urls
+          : loser.checkin_photo_urls,
+      descent_photo_url: winner.descent_photo_url ?? loser.descent_photo_url ?? null,
+      descent_photo_urls:
+        winner.descent_photo_urls && winner.descent_photo_urls.length > 0
+          ? winner.descent_photo_urls
+          : loser.descent_photo_urls,
+      checkin_verified_at: winner.checkin_verified_at ?? loser.checkin_verified_at ?? null,
+      cleared_at: winner.cleared_at ?? loser.cleared_at ?? null,
+    });
   }
   return Array.from(byId.values()).sort((a, b) => {
     if (a.is_sample !== b.is_sample) return a.is_sample ? 1 : -1;
@@ -69,48 +94,52 @@ export default function App() {
     liveSessionsRef.current = liveSessions;
   }, [liveSessions]);
 
-  // Hydrate persistent Auth + Offline sessions + Notifications + Server sessions
-  useEffect(() => {
-    let active = true;
+  const hydrateData = useCallback(async (activeRef: { active: boolean }) => {
+    const [persistedAuth, offlineSessions, persistedNotifs] = await Promise.all([
+      loadPersistedPrototypeAuth(),
+      loadPersistedPrototypeSessions(),
+      loadPrototypeNotifications(),
+    ]);
 
-    void (async () => {
-      const [persistedAuth, offlineSessions, persistedNotifs] = await Promise.all([
-        loadPersistedPrototypeAuth(),
-        loadPersistedPrototypeSessions(),
-        loadPrototypeNotifications(),
-      ]);
+    if (!activeRef.active) return;
+    if (persistedAuth) {
+      setAuthSession((prev) => prev ?? persistedAuth);
+    }
+    setNotifications(persistedNotifs);
+    if (offlineSessions.length > 0) {
+      setLiveSessions((prev) => {
+        const merged = mergeSessionLists(offlineSessions, prev).filter((s) => !s.is_sample);
+        liveSessionsRef.current = merged;
+        return merged;
+      });
+    }
 
-      if (!active) return;
-      if (persistedAuth) {
-        setAuthSession((prev) => prev ?? persistedAuth);
-      }
-      if (persistedNotifs.length > 0) {
-        setNotifications(persistedNotifs);
-      }
-      if (offlineSessions.length > 0) {
-        setLiveSessions((prev) => {
-          const merged = mergeSessionLists(offlineSessions, prev).filter((s) => !s.is_sample);
-          liveSessionsRef.current = merged;
-          return merged;
-        });
-      }
-
-      const serverSessions = await fetchPrototypeSessionsFromServer();
-      if (!active || !serverSessions) return;
-      const serverLive = serverSessions.filter((s) => !s.is_sample);
-      if (serverLive.length > 0) {
-        setLiveSessions((prev) => {
-          const merged = mergeSessionLists(serverLive, prev).filter((s) => !s.is_sample);
-          liveSessionsRef.current = merged;
-          return merged;
-        });
-      }
-    })();
-
-    return () => {
-      active = false;
-    };
+    const serverSessions = await fetchPrototypeSessionsFromServer();
+    if (!activeRef.active || !serverSessions) return;
+    const serverLive = serverSessions.filter((s) => !s.is_sample);
+    if (serverLive.length > 0) {
+      setLiveSessions((prev) => {
+        const merged = mergeSessionLists(serverLive, prev).filter((s) => !s.is_sample);
+        liveSessionsRef.current = merged;
+        return merged;
+      });
+    }
   }, []);
+
+  // Hydrate persistent Auth + Offline sessions + Notifications + Server sessions on mount & auth switch
+  useEffect(() => {
+    const state = { active: true };
+    void hydrateData(state);
+
+    const handleFocus = () => {
+      void hydrateData(state);
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      state.active = false;
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [authSession?.user_id, hydrateData]);
 
   // Online/offline watcher & automatic pending queue sync
   useEffect(() => {
@@ -154,6 +183,9 @@ export default function App() {
   const handleLogout = useCallback(() => {
     setAuthSession(null);
     void savePersistedPrototypeAuth(null);
+    if (typeof window !== 'undefined') {
+      window.history.replaceState({ hgLoggedOut: true }, '');
+    }
   }, []);
 
   const handleUpsertSession = useCallback(async (session: GroupVerificationSession) => {
@@ -203,6 +235,7 @@ export default function App() {
   const handleUpdateProfile = useCallback(
     async (updates: {
       display_name?: string;
+      bio?: string;
       phone?: string;
       city?: string;
       emergency_contact?: string;

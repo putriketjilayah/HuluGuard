@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
   BarChart3,
@@ -13,8 +13,6 @@ import {
   ListChecks,
   LogOut,
   MapPin,
-  QrCode,
-  ScanLine,
   ShieldAlert,
   ShieldCheck,
   UserCheck,
@@ -45,6 +43,7 @@ interface OfficerWorkspaceProps {
   onMarkAllNotificationsRead: () => Promise<void>;
   onUpdateProfile: (updates: {
     display_name?: string;
+    bio?: string;
     post_name?: string;
     notify_discrepancy?: boolean;
   }) => Promise<void>;
@@ -91,7 +90,6 @@ export function OfficerWorkspace({
 }: OfficerWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<OfficerTab>('beranda');
   const [queueFilter, setQueueFilter] = useState<QueueFilter>('all');
-  const [qrInput, setQrInput] = useState('');
   const [showScannerModal, setShowScannerModal] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
   const [scanMessage, setScanMessage] = useState<string | null>(null);
@@ -101,6 +99,7 @@ export function OfficerWorkspace({
 
   // Officer Profile & Settings state
   const [editOfficerName, setEditOfficerName] = useState(authSession.display_name);
+  const [editOfficerBio, setEditOfficerBio] = useState(authSession.bio ?? '');
   const [editPostName, setEditPostName] = useState(
     authSession.post_name ?? 'Pos Basecamp Cibodas'
   );
@@ -110,6 +109,82 @@ export function OfficerWorkspace({
   const [profileSavedMsg, setProfileSavedMsg] = useState<string | null>(null);
 
   const itemRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const isRestoringHistoryRef = useRef(false);
+  const lastHistoryKeyRef = useRef<string>('');
+
+  useEffect(() => {
+    setEditOfficerName(authSession.display_name);
+    setEditOfficerBio(authSession.bio ?? '');
+    setEditPostName(authSession.post_name ?? 'Pos Basecamp Cibodas');
+    setEditNotifyDiscrepancy(authSession.notify_discrepancy ?? true);
+  }, [authSession]);
+
+  // Browser back-button (popstate) management for mobile & desktop
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const initialSnap = {
+      hgRole: 'PETUGAS' as const,
+      tab: 'beranda' as OfficerTab,
+      filter: 'all' as QueueFilter,
+      expandedId: null as string | null,
+      scanner: false,
+      notif: false,
+    };
+    lastHistoryKeyRef.current = JSON.stringify(initialSnap);
+    window.history.replaceState(initialSnap, '');
+
+    const onPopState = (event: PopStateEvent) => {
+      const st = event.state as Partial<typeof initialSnap> | null;
+      isRestoringHistoryRef.current = true;
+      if (st && st.hgRole === 'PETUGAS') {
+        const nextSnap = {
+          hgRole: 'PETUGAS' as const,
+          tab: st.tab ?? 'beranda',
+          filter: st.filter ?? 'all',
+          expandedId: st.expandedId ?? null,
+          scanner: Boolean(st.scanner),
+          notif: Boolean(st.notif),
+        };
+        lastHistoryKeyRef.current = JSON.stringify(nextSnap);
+        setActiveTab(nextSnap.tab);
+        setQueueFilter(nextSnap.filter);
+        setExpandedSessionId(nextSnap.expandedId);
+        setShowScannerModal(nextSnap.scanner);
+        setShowNotifications(nextSnap.notif);
+      } else {
+        lastHistoryKeyRef.current = JSON.stringify(initialSnap);
+        setShowScannerModal(false);
+        setShowNotifications(false);
+        setExpandedSessionId(null);
+        setActiveTab('beranda');
+        setQueueFilter('all');
+        window.history.pushState(initialSnap, '');
+      }
+      setTimeout(() => {
+        isRestoringHistoryRef.current = false;
+      }, 0);
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || isRestoringHistoryRef.current) return;
+    const snap = {
+      hgRole: 'PETUGAS' as const,
+      tab: activeTab,
+      filter: queueFilter,
+      expandedId: expandedSessionId,
+      scanner: showScannerModal,
+      notif: showNotifications,
+    };
+    const key = JSON.stringify(snap);
+    if (key !== lastHistoryKeyRef.current) {
+      lastHistoryKeyRef.current = key;
+      window.history.pushState(snap, '');
+    }
+  }, [activeTab, queueFilter, expandedSessionId, showScannerModal, showNotifications]);
 
   const stats = useMemo(() => aggregateManagerDashboardStats(allSessions), [allSessions]);
 
@@ -118,7 +193,9 @@ export function OfficerWorkspace({
       allSessions.filter(
         (s) =>
           !s.is_sample &&
-          (s.expedition_stage === 'QR_CHECKIN_ISSUED' || s.expedition_stage === 'ACTIVE_HIKING')
+          s.expedition_stage !== 'CLEARED' &&
+          s.expedition_stage !== 'DESCENT_ANALYZED' &&
+          !s.descent_analysis
       ),
     [allSessions]
   );
@@ -138,14 +215,10 @@ export function OfficerWorkspace({
 
   const filteredQueue = useMemo(() => {
     if (queueFilter === 'naik') return naikSessions;
-    if (queueFilter === 'turun') {
-      return allSessions.filter(
-        (s) => s.expedition_stage === 'DESCENT_ANALYZED' || s.descent_analysis !== null
-      );
-    }
+    if (queueFilter === 'turun') return awaitingDescentSessions;
     if (queueFilter === 'selesai') return clearedSessions;
     return allSessions;
-  }, [allSessions, clearedSessions, naikSessions, queueFilter]);
+  }, [allSessions, awaitingDescentSessions, clearedSessions, naikSessions, queueFilter]);
 
   const officerNotifications = useMemo(
     () =>
@@ -170,14 +243,14 @@ export function OfficerWorkspace({
           block: 'nearest',
         });
       });
-    }, 60);
+    }, 80);
   };
 
-  const handleScanOrLookupQr = (rawValue: string) => {
+  const handleScanOrLookupQr = (rawValue: string): { ok: boolean; message?: string } => {
     const parsed = parseHikerQrOrLookupInput(rawValue);
     if (!parsed.ok) {
       setScanMessage(parsed.message);
-      return;
+      return { ok: false, message: parsed.message };
     }
 
     if (parsed.kind === 'CHECKIN') {
@@ -188,17 +261,15 @@ export function OfficerWorkspace({
           (s.checkin_code && s.checkin_code === parsed.payload.checkin_code)
       );
       if (!match) {
-        setScanMessage(
-          `QR Check-in (${parsed.payload.hiker_id}) belum tersimpan di daftar sesi pos ini.`
-        );
-        return;
+        const msg = `QR Check-in (${parsed.payload.hiker_id}) belum tersimpan di daftar sesi pos ini.`;
+        setScanMessage(msg);
+        return { ok: false, message: msg };
       }
-      setScanMessage(
-        `QR Check-in ditemukan: ${match.group_name} (${match.checkin_code ?? match.hiker_id ?? ''}).`
-      );
+      const msg = `QR Check-in ditemukan: ${match.group_name} (${match.checkin_code ?? match.hiker_id ?? ''}).`;
+      setScanMessage(msg);
       setShowScannerModal(false);
-      focusQueueItem(match.id, 'naik');
-      return;
+      focusQueueItem(match.id, match.expedition_stage === 'CLEARED' ? 'all' : 'naik');
+      return { ok: true, message: msg };
     }
 
     if (parsed.kind === 'DESCENT') {
@@ -209,66 +280,84 @@ export function OfficerWorkspace({
           (s.descent_code && s.descent_code === parsed.payload.descent_code)
       );
       if (!match) {
-        setScanMessage(
-          `QR Turun (${parsed.payload.hiker_id}) belum ditemukan di daftar sesi pos ini.`
-        );
-        return;
+        const msg = `QR Turun (${parsed.payload.hiker_id}) belum ditemukan di daftar sesi pos ini.`;
+        setScanMessage(msg);
+        return { ok: false, message: msg };
       }
-      setScanMessage(
-        `QR Turun ditemukan: ${match.group_name} · Status ${parsed.payload.recommended_status}.`
-      );
+      const msg = `QR Turun ditemukan: ${match.group_name} · Status ${parsed.payload.recommended_status}.`;
+      setScanMessage(msg);
       setShowScannerModal(false);
-      focusQueueItem(match.id, 'turun');
-      return;
+      focusQueueItem(match.id, match.expedition_stage === 'CLEARED' ? 'selesai' : 'turun');
+      return { ok: true, message: msg };
     }
 
-    const byCodeOrId = allSessions.find(
-      (s) =>
-        s.checkin_code?.toUpperCase() === parsed.identifier ||
-        s.descent_code?.toUpperCase() === parsed.identifier ||
-        s.hiker_id?.toUpperCase() === parsed.identifier ||
-        s.id.toUpperCase() === parsed.identifier ||
-        s.checkin_qr_digest?.toUpperCase() === parsed.identifier ||
-        s.descent_qr_digest?.toUpperCase() === parsed.identifier
-    );
+    const normQuery = parsed.identifier.replace(/[^A-Z0-9]/g, '');
+    const byCodeOrId = allSessions.find((s) => {
+      const candidates = [
+        s.checkin_code,
+        s.descent_code,
+        s.hiker_id,
+        s.id,
+        s.checkin_qr_digest,
+        s.descent_qr_digest,
+      ];
+      return candidates.some((c) => {
+        if (!c) return false;
+        const upper = c.toUpperCase();
+        if (upper === parsed.identifier) return true;
+        return normQuery.length >= 4 && upper.replace(/[^A-Z0-9]/g, '') === normQuery;
+      });
+    });
+
     if (!byCodeOrId) {
-      setScanMessage(`Tidak ada pendaki dengan kode "${parsed.identifier}".`);
-      return;
+      const msg = `Tidak ada pendaki dengan kode "${parsed.identifier}".`;
+      setScanMessage(msg);
+      return { ok: false, message: msg };
     }
-    setScanMessage(`Sesi ${byCodeOrId.group_name} dibuka.`);
+    const msg = `Sesi ${byCodeOrId.group_name} dibuka.`;
+    setScanMessage(msg);
     setShowScannerModal(false);
-    focusQueueItem(
-      byCodeOrId.id,
-      byCodeOrId.descent_analysis ? 'turun' : 'naik'
-    );
+    const targetFilter: QueueFilter =
+      byCodeOrId.expedition_stage === 'CLEARED'
+        ? 'selesai'
+        : byCodeOrId.expedition_stage === 'DESCENT_ANALYZED'
+        ? 'turun'
+        : byCodeOrId.is_sample
+        ? 'all'
+        : 'naik';
+    focusQueueItem(byCodeOrId.id, targetFilter);
+    return { ok: true, message: msg };
   };
 
   const handleVerifyCheckinBarangSesuai = async (session: GroupVerificationSession) => {
     setIsUpdating(true);
-    const now = new Date().toISOString();
-    await onUpsertSession({
-      ...session,
-      ranger_name: authSession.display_name,
-      expedition_stage: 'ACTIVE_HIKING',
-      checkin_verified_at: now,
-      verified_at: now,
-    });
-    await onAddNotification({
-      id: `notif-checkin-ok-${session.id}-${Date.now()}`,
-      recipient_role: 'PENDAKI',
-      recipient_email: session.hiker_email,
-      recipient_hiker_id: session.hiker_id,
-      session_id: session.id,
-      title: `Check-in Diverifikasi · ${session.mountain_name}`,
-      message: `Petugas ${authSession.display_name} (${authSession.post_name ?? 'Pos Basecamp'}) memverifikasi barang bawaanmu. Status resmi AKTIF MENDAKI.`,
-      tone: 'success',
-      read: false,
-      created_at: now,
-    });
-    setScanMessage(
-      `Check-in ${session.checkin_code ?? session.group_name} terverifikasi! Status pendaki AKTIF MENDAKI.`
-    );
-    setIsUpdating(false);
+    try {
+      const now = new Date().toISOString();
+      await onUpsertSession({
+        ...session,
+        ranger_name: authSession.display_name,
+        expedition_stage: 'ACTIVE_HIKING',
+        checkin_verified_at: now,
+        verified_at: now,
+      });
+      await onAddNotification({
+        id: `notif-checkin-ok-${session.id}-${Date.now()}`,
+        recipient_role: 'PENDAKI',
+        recipient_email: session.hiker_email,
+        recipient_hiker_id: session.hiker_id,
+        session_id: session.id,
+        title: `Check-in Diverifikasi · ${session.mountain_name}`,
+        message: `Petugas ${authSession.display_name} (${authSession.post_name ?? 'Pos Basecamp'}) memverifikasi barang bawaanmu. Status: Terverifikasi Naik / Sedang Mendaki.`,
+        tone: 'success',
+        read: false,
+        created_at: now,
+      });
+      setScanMessage(
+        `Check-in ${session.checkin_code ?? session.group_name} terverifikasi! Status pendaki: Terverifikasi Naik / Sedang Mendaki.`
+      );
+    } finally {
+      setIsUpdating(false);
+    }
   };
 
   const handleFinalizeDescentDecision = async (
@@ -276,52 +365,58 @@ export function OfficerWorkspace({
     decision: RangerFinalDecision
   ) => {
     setIsUpdating(true);
-    const now = new Date().toISOString();
-    const finalStatus: VerificationStatus = mapDecisionToFinalStatus(decision);
-    const customNote = (officerNoteBySession[session.id] ?? '').trim();
+    try {
+      const now = new Date().toISOString();
+      const finalStatus: VerificationStatus = mapDecisionToFinalStatus(decision);
+      const customNote = (officerNoteBySession[session.id] ?? '').trim();
 
-    await onUpsertSession({
-      ...session,
-      ranger_name: authSession.display_name,
-      expedition_stage: 'CLEARED',
-      final_status: finalStatus,
-      ranger_decision: decision,
-      ranger_note:
-        customNote ||
-        `Keputusan Petugas (${authSession.display_name}): ${decision}.`,
-      cleared_at: now,
-      verified_at: now,
-    });
+      await onUpsertSession({
+        ...session,
+        ranger_name: authSession.display_name,
+        expedition_stage: 'CLEARED',
+        final_status: finalStatus,
+        ranger_decision: decision,
+        ranger_note:
+          customNote ||
+          `Keputusan Petugas (${authSession.display_name}): ${decision}.`,
+        cleared_at: now,
+        verified_at: now,
+      });
 
-    await onAddNotification({
-      id: `notif-descent-final-${session.id}-${Date.now()}`,
-      recipient_role: 'PENDAKI',
-      recipient_email: session.hiker_email,
-      recipient_hiker_id: session.hiker_id,
-      session_id: session.id,
-      title:
-        finalStatus === 'Review'
-          ? `Tindak Lanjut Sampah · ${session.mountain_name}`
-          : finalStatus === 'Plus-One'
-          ? `Reward Plus-One Diterima · ${session.mountain_name}`
-          : `Pendakian Selesai · ${session.mountain_name}`,
-      message:
-        customNote ||
-        `Petugas ${authSession.display_name} menetapkan keputusan: ${decision} (${finalStatus}).`,
-      tone: finalStatus === 'Review' ? 'warning' : 'success',
-      read: false,
-      created_at: now,
-    });
+      await onAddNotification({
+        id: `notif-descent-final-${session.id}-${Date.now()}`,
+        recipient_role: 'PENDAKI',
+        recipient_email: session.hiker_email,
+        recipient_hiker_id: session.hiker_id,
+        session_id: session.id,
+        title:
+          finalStatus === 'Review'
+            ? `Tindak Lanjut Sampah · ${session.mountain_name}`
+            : finalStatus === 'Plus-One'
+            ? `Reward Plus-One Diterima · ${session.mountain_name}`
+            : `Pendakian Selesai · ${session.mountain_name}`,
+        message:
+          customNote ||
+          `Petugas ${authSession.display_name} menetapkan keputusan: ${decision} (${finalStatus}).`,
+        tone: finalStatus === 'Review' ? 'warning' : 'success',
+        read: false,
+        created_at: now,
+      });
 
-    setOfficerNoteBySession((prev) => {
-      const next = { ...prev };
-      delete next[session.id];
-      return next;
-    });
-    setScanMessage(
-      `Verifikasi turun ${session.descent_code ?? session.group_name} selesai (${decision}). Notifikasi terkirim ke pendaki.`
-    );
-    setIsUpdating(false);
+      setOfficerNoteBySession((prev) => {
+        const next = { ...prev };
+        delete next[session.id];
+        return next;
+      });
+      setScanMessage(
+        `Verifikasi turun ${session.descent_code ?? session.group_name} selesai (${decision}). Notifikasi terkirim ke pendaki.`
+      );
+      if (queueFilter === 'turun') {
+        focusQueueItem(session.id, 'selesai');
+      }
+    } finally {
+      setIsUpdating(false);
+    }
   };
 
   return (
@@ -524,36 +619,6 @@ export function OfficerWorkspace({
                   </p>
                 </button>
               </div>
-
-              {/* Quick Lookup Bar */}
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleScanOrLookupQr(qrInput);
-                }}
-                className="rounded-2xl border border-[#DCE3D6] bg-white p-3.5 space-y-2"
-              >
-                <label className="flex items-center gap-1.5 text-xs font-bold text-[#1B3B2B]">
-                  <QrCode className="h-4 w-4" aria-hidden="true" />
-                  <span>Cari Cepat Kode Naik / Turun atau ID Pendaki</span>
-                </label>
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <input
-                    type="text"
-                    value={qrInput}
-                    onChange={(e) => setQrInput(e.target.value)}
-                    placeholder="Ketik HG-NAIK-..., HG-TURUN-..., HGR-..., atau tempel data QR"
-                    className="min-h-[42px] flex-1 rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] px-3 text-xs text-[#1B3B2B] focus:border-[#1B3B2B] focus:bg-white focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    className="inline-flex min-h-[42px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#1B3B2B] px-4 text-xs font-bold text-[#F8F9F5] hover:bg-[#142D20]"
-                  >
-                    <ScanLine className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Buka Sesi</span>
-                  </button>
-                </div>
-              </form>
             </div>
           )}
 
@@ -863,6 +928,17 @@ export function OfficerWorkspace({
 
                                 {/* Decision Buttons */}
                                 <div className="space-y-2 pt-1">
+                                  {session.expedition_stage === 'CLEARED' && (
+                                    <div className="flex items-center justify-between gap-2 rounded-xl border border-[#C8E3A6] bg-[#E8F0E4] px-3 py-2 text-xs text-[#1B3B2B]">
+                                      <span className="font-bold">
+                                        Keputusan Tersimpan: {session.ranger_decision}
+                                      </span>
+                                      <span className="rounded-full bg-[#1B3B2B] px-2 py-0.5 text-[10px] font-bold text-[#F8F9F5]">
+                                        {session.final_status}
+                                      </span>
+                                    </div>
+                                  )}
+
                                   <input
                                     type="text"
                                     value={officerNoteBySession[session.id] ?? ''}
@@ -880,41 +956,62 @@ export function OfficerWorkspace({
                                     <button
                                       type="button"
                                       disabled={isUpdating}
-                                      onClick={() =>
-                                        void handleFinalizeDescentDecision(session, 'Setujui Match')
-                                      }
-                                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-[#1B3B2B] px-3 py-2 text-xs font-bold text-[#F8F9F5] hover:bg-[#142D20]"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleFinalizeDescentDecision(
+                                          session,
+                                          'Setujui Match'
+                                        );
+                                      }}
+                                      className={`inline-flex min-h-[44px] cursor-pointer touch-manipulation items-center justify-center gap-1.5 rounded-xl bg-[#1B3B2B] px-3 py-2 text-xs font-bold text-[#F8F9F5] transition hover:bg-[#142D20] active:scale-[0.98] disabled:opacity-60 ${
+                                        session.expedition_stage === 'CLEARED' &&
+                                        session.ranger_decision === 'Setujui Match'
+                                          ? 'ring-2 ring-[#C8E3A6] ring-offset-1'
+                                          : ''
+                                      }`}
                                     >
-                                      <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                                       <span>Setujui Match</span>
                                     </button>
                                     <button
                                       type="button"
                                       disabled={isUpdating}
-                                      onClick={() =>
+                                      onClick={(e) => {
+                                        e.stopPropagation();
                                         void handleFinalizeDescentDecision(
                                           session,
-                                          'Catat Kekurangan / Tindak Lanjut'
-                                        )
-                                      }
-                                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-[#B34232]/35 bg-[#FDF1EF] px-3 py-2 text-xs font-bold text-[#B34232]"
+                                          'Verifikasi Reward Plus-One'
+                                        );
+                                      }}
+                                      className={`inline-flex min-h-[44px] cursor-pointer touch-manipulation items-center justify-center gap-1.5 rounded-xl bg-[#C8E3A6] px-3 py-2 text-xs font-bold text-[#1B3B2B] transition hover:bg-[#BAE08F] active:scale-[0.98] disabled:opacity-60 ${
+                                        session.expedition_stage === 'CLEARED' &&
+                                        session.ranger_decision === 'Verifikasi Reward Plus-One'
+                                          ? 'ring-2 ring-[#1B3B2B] ring-offset-1'
+                                          : ''
+                                      }`}
                                     >
-                                      <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
-                                      <span>Catat Kekurangan</span>
+                                      <Award className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                      <span>Verifikasi Plus-One</span>
                                     </button>
                                     <button
                                       type="button"
                                       disabled={isUpdating}
-                                      onClick={() =>
+                                      onClick={(e) => {
+                                        e.stopPropagation();
                                         void handleFinalizeDescentDecision(
                                           session,
-                                          'Verifikasi Reward Plus-One'
-                                        )
-                                      }
-                                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-[#C8E3A6] px-3 py-2 text-xs font-bold text-[#1B3B2B]"
+                                          'Catat Kekurangan / Tindak Lanjut'
+                                        );
+                                      }}
+                                      className={`inline-flex min-h-[44px] cursor-pointer touch-manipulation items-center justify-center gap-1.5 rounded-xl border border-[#B34232]/35 bg-[#FDF1EF] px-3 py-2 text-xs font-bold text-[#B34232] transition hover:bg-[#FADFD9] active:scale-[0.98] disabled:opacity-60 ${
+                                        session.expedition_stage === 'CLEARED' &&
+                                        session.ranger_decision === 'Catat Kekurangan / Tindak Lanjut'
+                                          ? 'ring-2 ring-[#B34232] ring-offset-1'
+                                          : ''
+                                      }`}
                                     >
-                                      <Award className="h-3.5 w-3.5" aria-hidden="true" />
-                                      <span>Reward Plus-One</span>
+                                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                      <span>Catat Kekurangan / Review</span>
                                     </button>
                                   </div>
                                 </div>
@@ -1016,6 +1113,7 @@ export function OfficerWorkspace({
                   e.preventDefault();
                   await onUpdateProfile({
                     display_name: editOfficerName,
+                    bio: editOfficerBio,
                     post_name: editPostName,
                     notify_discrepancy: editNotifyDiscrepancy,
                   });
@@ -1053,6 +1151,19 @@ export function OfficerWorkspace({
                     value={editPostName}
                     onChange={(e) => setEditPostName(e.target.value)}
                     placeholder="Contoh: Pos Basecamp Cibodas"
+                    className="min-h-[40px] w-full rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] px-3 text-xs text-[#1B3B2B] focus:border-[#1B3B2B] focus:bg-white focus:outline-none"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-semibold text-[#5C6F63]">
+                    Status / Bio Petugas Pos
+                  </span>
+                  <input
+                    type="text"
+                    value={editOfficerBio}
+                    onChange={(e) => setEditOfficerBio(e.target.value)}
+                    placeholder="Contoh: Siaga jalur pagi · Edukasi bawa turun sampah"
                     className="min-h-[40px] w-full rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] px-3 text-xs text-[#1B3B2B] focus:border-[#1B3B2B] focus:bg-white focus:outline-none"
                   />
                 </label>
@@ -1132,10 +1243,6 @@ export function OfficerWorkspace({
             );
           })}
         </nav>
-
-        <footer className="border-t border-[#E3E7DE] bg-[#E8F0E4]/55 px-4 py-2.5 text-center text-[10px] text-[#5C6F63]">
-          Active Engine: Gemini Multimodal Vision (Semifinal Prototype) | Edge YOLOv11n Offline Mode: Scheduled for Final Day
-        </footer>
       </div>
     </div>
   );

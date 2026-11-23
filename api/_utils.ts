@@ -187,37 +187,46 @@ export function mapGeminiErrorResponse(err: unknown): { status: number; message:
   if (/403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(msg)) {
     return {
       status: 403,
-      message: 'Akses Gemini API ditolak atau kunci API tidak valid.',
+      message: 'Akses layanan analisis foto ditolak atau kunci API server belum valid.',
     };
   }
   if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
     return {
       status: 429,
-      message: 'Kuota permintaan Gemini Vision API sedang penuh sementara. Coba lagi sebentar.',
+      message: 'Layanan analisis foto sedang padat sementara. Coba lagi sebentar.',
     };
   }
   if (isTransientVisionError(err)) {
     return {
       status: 503,
       message:
-        'Server Gemini Vision sedang mengalami lonjakan trafik sementara (503). Tunggu beberapa detik lalu ketuk Coba Analisis Ulang.',
+        'Server analisis foto sedang sibuk sementara. Tunggu beberapa detik lalu ketuk Periksa Ulang.',
     };
   }
   if (/404|NOT_FOUND/i.test(msg)) {
     return {
       status: 502,
-      message: `Model ${GEMINI_VISION_MODEL} tidak tersedia sementara.`,
+      message: 'Layanan analisis foto tidak tersedia sementara.',
     };
   }
   return {
     status: 502,
-    message: `Gagal memproses gambar melalui Gemini Vision API: ${msg.slice(0, 180)}`,
+    message: 'Gagal memproses foto. Pastikan foto jelas lalu coba lagi.',
   };
 }
 
 export function normalizeWasteCategoryServer(raw: string): WasteCategoryId {
   const clean = raw.trim().toLowerCase();
-  if (clean === 'plastic_bottle' || clean.includes('bottle') || clean.includes('botol')) {
+  if (
+    clean === 'plastic_bottle' ||
+    clean.includes('bottle') ||
+    clean.includes('botol') ||
+    clean.includes('kaca') ||
+    clean.includes('glass') ||
+    clean.includes('beling') ||
+    clean.includes('kecap') ||
+    clean.includes('sirup')
+  ) {
     return 'plastic_bottle';
   }
   if (

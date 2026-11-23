@@ -1439,39 +1439,46 @@ async function startServer() {
     if (/403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(msg)) {
       return {
         status: 403,
-        message:
-          'Akses Gemini API ditolak atau kunci API tidak valid. Periksa kembali konfigurasi API key di Settings > Secrets.',
+        message: 'Akses layanan analisis foto ditolak atau kunci API server belum valid.',
       };
     }
     if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
       return {
         status: 429,
-        message:
-          'Kuota permintaan Gemini Vision API sedang penuh sementara. Coba lagi beberapa saat atau periksa kuota API key.',
+        message: 'Layanan analisis foto sedang padat sementara. Coba lagi beberapa saat.',
       };
     }
     if (isTransientVisionError(err)) {
       return {
         status: 503,
         message:
-          'Server Gemini Vision sedang mengalami lonjakan trafik sementara (503). Tunggu beberapa detik lalu ketuk Coba Analisis Ulang.',
+          'Server analisis foto sedang sibuk sementara. Tunggu beberapa detik lalu ketuk Periksa Ulang.',
       };
     }
     if (/404|NOT_FOUND/i.test(msg)) {
       return {
         status: 502,
-        message: `Model ${GEMINI_VISION_MODEL} tidak ditemukan atau sedang tidak tersedia.`,
+        message: 'Layanan analisis foto tidak tersedia sementara.',
       };
     }
     return {
       status: 502,
-      message: `Gagal memproses gambar melalui Gemini Vision API: ${msg.slice(0, 180)}`,
+      message: 'Gagal memproses foto. Pastikan foto jelas lalu coba lagi.',
     };
   }
 
   function normalizeWasteCategoryServer(raw: string): WasteCategoryId {
     const clean = raw.trim().toLowerCase();
-    if (clean === 'plastic_bottle' || clean.includes('bottle') || clean.includes('botol')) {
+    if (
+      clean === 'plastic_bottle' ||
+      clean.includes('bottle') ||
+      clean.includes('botol') ||
+      clean.includes('kaca') ||
+      clean.includes('glass') ||
+      clean.includes('beling') ||
+      clean.includes('kecap') ||
+      clean.includes('sirup')
+    ) {
       return 'plastic_bottle';
     }
     if (
@@ -1509,18 +1516,18 @@ async function startServer() {
       typeof body.mountainName === 'string' ? body.mountainName.trim().slice(0, 100) : '';
 
     const promptText = [
-      'Kamu adalah sistem Computer Vision HuluGuard di pos pendakian gunung Indonesia.',
+      'Kamu adalah sistem pencatat logistik pendakian HuluGuard di pos gunung Indonesia.',
       `Tugasmu menganalisis ${parsedImages.images.length} foto barang bawaan / logistik pendaki saat CHECK-IN sebelum mendaki secara konsisten.`,
       groupName ? `Pendaki: ${groupName}.` : '',
       mountainName ? `Gunung/Jalur: ${mountainName}.` : '',
       'Aturan pengelompokan dan penamaan WAJIB (SANGAT KETAT):',
       '1. Kelompokkan semua kemasan sekali pakai & potensi sampah ke TEPAT 4 kategori berikut:',
-      '   - "plastic_bottle": botol air mineral, botol minuman/isotonik, botol plastik sekali pakai.',
+      '   - "plastic_bottle": SEMUA botol sekali pakai baik BOTOL PLASTIK maupun BOTOL KACA (botol air mineral, minuman isotonik, botol kaca minuman, botol kecap/saus kaca, botol sirup/obat kaca yang rawan pecah di jalur).',
       '   - "food_wrapper": bungkus makanan, mi instan, snack, sachet minuman, plastik kemasan/alas makanan.',
       '   - "metal_can": kaleng minuman, kaleng makanan (sarden, kornet), kemasan logam.',
       '   - "other_waste": wadah styrofoam sekali pakai, sendok/garpu plastik sekali pakai, tisu bekas/tisu basah, tabung gas portabel sekali pakai, baterai, sampah lainnya.',
-      '2. Pisahkan SELURUH perlengkapan PAKAI ULANG (reusable_gear) ke array "excluded_reusable_gear": tumbler, botol minum stainless/reusable, kotak makan reusable, nesting, alat makan berulang pakai, kompor. JANGAN masukkan barang pakai ulang ke daftar sampah wajib turun.',
-      '3. Gunakan nama item Bahasa Indonesia yang ringkas, baku, dan konsisten (misal: "Botol Air Mineral", "Bungkus Mi Instan", "Kaleng Minuman", "Wadah Styrofoam", "Sendok Plastik"). JANGAN mencantumkan estimasi berat (kg/gram).',
+      '2. Pisahkan SELURUH perlengkapan PAKAI ULANG / DAPUR (reusable_gear) ke array "excluded_reusable_gear": tumbler, botol minum stainless/reusable, kotak makan reusable, nesting, alat makan berulang pakai, kompor. JANGAN masukkan barang pakai ulang ke daftar sampah wajib turun.',
+      '3. Gunakan nama item Bahasa Indonesia yang ringkas, baku, dan konsisten (misal: "Botol Air Mineral", "Botol Kaca Minuman", "Botol Saus Kaca", "Bungkus Mi Instan", "Kaleng Minuman", "Wadah Styrofoam", "Sendok Plastik"). JANGAN mencantumkan estimasi berat (kg/gram).',
       '4. Jika ada lebih dari satu foto, gabungkan item yang sama ke jumlah total tanpa menduplikasi.',
       '5. Hanya laporkan item yang benar-benar terlihat di foto; jangan mengarang item yang tidak ada.',
     ]
@@ -1719,7 +1726,7 @@ async function startServer() {
         : '(Daftar target kosong: setiap sampah yang dibawa turun dihitung sebagai sampah ekstra / Plus-One)',
       `Total target per kategori: plastic_bottle=${expectedByCat.plastic_bottle}, food_wrapper=${expectedByCat.food_wrapper}, metal_can=${expectedByCat.metal_can}, other_waste=${expectedByCat.other_waste}.`,
       'Instruksi analisis visual:',
-      '1. Hitung jumlah total kemasan/sampah pada seluruh FOTO DESCENT untuk TEPAT 4 kategori: "plastic_bottle" (Botol), "food_wrapper" (Bungkus), "metal_can" (Kaleng), "other_waste" (Sampah seperti styrofoam, sendok plastik sekali pakai, tisu).',
+      '1. Hitung jumlah total kemasan/sampah pada seluruh FOTO DESCENT untuk TEPAT 4 kategori: "plastic_bottle" (Botol Plastik & Botol Kaca seperti botol minuman/kecap/saus), "food_wrapper" (Bungkus/Sachet), "metal_can" (Kaleng), "other_waste" (Sampah seperti styrofoam, sendok plastik sekali pakai, tisu).',
       '2. PENTING: Kemasan bekas pendakian sering kali sudah GEPENG (diremas), TERLIPAT, PENYOK, SOBEK, atau KOTOR/BERLUMPUR. Tetap kenali dengan akurat sebagai item sampah yang sah.',
       '3. Abaikan perlengkapan pakai ulang (tumbler, kotak makan, nesting, kompor) jika ikut terlihat di foto descent.',
       '4. Tentukan recommended_status secara objektif ("Match", "Review", atau "Plus-One").',

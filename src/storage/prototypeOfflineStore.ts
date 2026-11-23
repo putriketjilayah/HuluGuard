@@ -443,6 +443,7 @@ export async function resolveLocalPrototypeAuth(params: {
     hiker_id: targetUser.hiker_id,
     display_name: targetUser.name,
     email: targetUser.email,
+    bio: targetUser.bio,
     phone: targetUser.phone,
     city: targetUser.city,
     emergency_contact: targetUser.emergency_contact,
@@ -461,6 +462,7 @@ export async function updateLocalPrototypeProfile(
   session: PrototypeAuthSession,
   updates: {
     display_name?: string;
+    bio?: string;
     phone?: string;
     city?: string;
     emergency_contact?: string;
@@ -474,6 +476,7 @@ export async function updateLocalPrototypeProfile(
       updates.display_name !== undefined && updates.display_name.trim()
         ? updates.display_name.trim()
         : session.display_name,
+    bio: updates.bio !== undefined ? updates.bio.trim().slice(0, 180) : session.bio,
     phone: updates.phone !== undefined ? updates.phone.trim() : session.phone,
     city: updates.city !== undefined ? updates.city.trim() : session.city,
     emergency_contact:
@@ -498,6 +501,7 @@ export async function updateLocalPrototypeProfile(
     const updatedUser: PrototypeRegisteredUser = {
       ...users[idx],
       name: nextSession.display_name,
+      bio: nextSession.bio,
       phone: nextSession.phone,
       city: nextSession.city,
       emergency_contact: nextSession.emergency_contact,

@@ -82,7 +82,7 @@ export async function analyzeCheckinPhotoWithGemini(params: {
         ok: false,
         errorMessage:
           (json && 'message' in json && json.message) ||
-          'Gagal menganalisis foto check-in menggunakan Gemini Multimodal Vision.',
+          'Gagal menganalisis foto bawaan. Silakan periksa foto dan coba lagi.',
       };
     }
 
@@ -100,7 +100,7 @@ export async function analyzeCheckinPhotoWithGemini(params: {
     return {
       ok: false,
       errorMessage:
-        'Tidak dapat menghubungi server Gemini Vision. Pastikan koneksi internet aktif.',
+        'Tidak dapat terhubung ke layanan analisis foto. Pastikan koneksi internet aktif.',
     };
   }
 }
@@ -148,7 +148,7 @@ export async function analyzeDescentPhotoWithGemini(params: {
         ok: false,
         errorMessage:
           (json && 'message' in json && json.message) ||
-          'Gagal mencocokkan foto descent menggunakan Gemini Multimodal Vision.',
+          'Gagal mencocokkan foto sampah turun. Silakan coba lagi.',
       };
     }
 
@@ -168,7 +168,7 @@ export async function analyzeDescentPhotoWithGemini(params: {
     return {
       ok: false,
       errorMessage:
-        'Tidak dapat menghubungi server Gemini Vision. Pastikan koneksi internet aktif.',
+        'Tidak dapat terhubung ke layanan analisis foto. Pastikan koneksi internet aktif.',
     };
   }
 }

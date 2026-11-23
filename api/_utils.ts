@@ -1,0 +1,139 @@
+import { GoogleGenAI } from '@google/genai';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { WasteCategoryId } from '../src/types/prototype.ts';
+
+export const GEMINI_VISION_MODEL = 'gemini-4-hydrogen';
+
+export const WASTE_CAT_ORDER: WasteCategoryId[] = [
+  'plastic_bottle',
+  'food_wrapper',
+  'metal_can',
+  'other_waste',
+];
+
+export type ServerlessReq = IncomingMessage & { body?: unknown };
+export type ServerlessRes = ServerResponse;
+
+export async function readJsonBody(req: ServerlessReq): Promise<Record<string, unknown>> {
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    return req.body as Record<string, unknown>;
+  }
+  if (typeof req.body === 'string') {
+    try {
+      const parsed = JSON.parse(req.body) as unknown;
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function sendJson(res: ServerlessRes, statusCode: number, payload: unknown): void {
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(JSON.stringify(payload));
+}
+
+export function parseInlineImageDataUrl(
+  rawUrl: unknown
+): { ok: true; mimeType: string; data: string } | { ok: false; message: string } {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return { ok: false, message: 'Data gambar wajib disertakan.' };
+  }
+  const match = rawUrl
+    .trim()
+    .match(/^data:(image\/(?:jpeg|jpg|png|webp|heic|heif));base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) {
+    return {
+      ok: false,
+      message: 'Format gambar harus berupa data URL JPEG, PNG, WEBP, atau HEIC yang valid.',
+    };
+  }
+  const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+  const base64Data = match[2].replace(/\s+/g, '');
+  const approxBytes = Math.floor((base64Data.length * 3) / 4);
+  if (approxBytes < 32 || approxBytes > 10 * 1024 * 1024) {
+    return {
+      ok: false,
+      message: 'Ukuran gambar harus antara 32 byte hingga 10 MB.',
+    };
+  }
+  return { ok: true, mimeType, data: base64Data };
+}
+
+export function getConfiguredGeminiClient():
+  | { ok: true; ai: GoogleGenAI }
+  | { ok: false; status: number; message: string } {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() ?? '';
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return {
+      ok: false,
+      status: 503,
+      message:
+        'GEMINI_API_KEY belum dikonfigurasi pada Environment Variables server.',
+    };
+  }
+  return {
+    ok: true,
+    ai: new GoogleGenAI({ apiKey }),
+  };
+}
+
+export function mapGeminiErrorResponse(err: unknown): { status: number; message: string } {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(msg)) {
+    return {
+      status: 403,
+      message: 'Akses Gemini API ditolak atau kunci API tidak valid.',
+    };
+  }
+  if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+    return {
+      status: 429,
+      message: 'Kuota permintaan Gemini Vision API sedang penuh sementara.',
+    };
+  }
+  if (/404|NOT_FOUND/i.test(msg)) {
+    return {
+      status: 502,
+      message: `Model ${GEMINI_VISION_MODEL} tidak tersedia sementara.`,
+    };
+  }
+  return {
+    status: 502,
+    message: `Gagal memproses gambar melalui Gemini Vision API: ${msg.slice(0, 180)}`,
+  };
+}
+
+export function normalizeWasteCategoryServer(raw: string): WasteCategoryId {
+  const clean = raw.trim().toLowerCase();
+  if (clean === 'plastic_bottle' || clean.includes('bottle') || clean.includes('botol')) {
+    return 'plastic_bottle';
+  }
+  if (
+    clean === 'food_wrapper' ||
+    clean.includes('wrapper') ||
+    clean.includes('bungkus') ||
+    clean.includes('sachet') ||
+    clean.includes('makanan')
+  ) {
+    return 'food_wrapper';
+  }
+  if (clean === 'metal_can' || clean.includes('can') || clean.includes('kaleng')) {
+    return 'metal_can';
+  }
+  return 'other_waste';
+}

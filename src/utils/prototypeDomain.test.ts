@@ -15,6 +15,10 @@ import {
   generateHikerUniqueId,
   parseHikerQrOrLookupInput,
 } from './prototypeQr.ts';
+import {
+  DEMO_PROTOTYPE_ACCOUNTS,
+  resolveLocalPrototypeAuth,
+} from '../storage/prototypeOfflineStore.ts';
 
 test('normalizeCategoryId maps raw category strings strictly to the 4 mandatory categories', () => {
   assert.equal(normalizeCategoryId('plastic_bottle'), 'plastic_bottle');
@@ -162,4 +166,37 @@ test('buildCheckinQrPayload & buildDescentQrPayload encode individual hiker ID a
   if (lookup.ok && lookup.kind === 'LOOKUP_ID') {
     assert.equal(lookup.identifier, hikerId);
   }
+});
+
+test('resolveLocalPrototypeAuth auto-registers unknown login, supports signup with name, and handles demo roles', async () => {
+  // 1. Short password & unregistered email auto-registers cleanly for PENDAKI
+  const autoHiker = await resolveLocalPrototypeAuth({
+    role: 'PENDAKI',
+    email: 'baru.naik@gmail.com',
+    password: '123',
+    isDemo: false,
+  });
+  assert.equal(autoHiker.role, 'PENDAKI');
+  assert.equal(autoHiker.email, 'baru.naik@gmail.com');
+  assert.ok(autoHiker.hiker_id?.startsWith('HGR-'));
+
+  // 2. Explicit Signup saves full name & role for PETUGAS cleanly
+  const signupOfficer = await resolveLocalPrototypeAuth({
+    role: 'PETUGAS',
+    name: 'Dewi Anggraini',
+    email: 'dewi.ranger',
+    password: 'ok',
+    isSignup: true,
+  });
+  assert.equal(signupOfficer.role, 'PETUGAS');
+  assert.equal(signupOfficer.display_name, 'Dewi Anggraini');
+  assert.equal(signupOfficer.email, 'dewi.ranger@huluguard.id');
+
+  // 3. Demo login returns seeded Demo account cleanly
+  const demoHiker = await resolveLocalPrototypeAuth({
+    role: 'PENDAKI',
+    isDemo: true,
+  });
+  assert.equal(demoHiker.email, DEMO_PROTOTYPE_ACCOUNTS.PENDAKI.email);
+  assert.equal(demoHiker.display_name, DEMO_PROTOTYPE_ACCOUNTS.PENDAKI.name);
 });

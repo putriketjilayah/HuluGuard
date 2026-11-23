@@ -1925,33 +1925,19 @@ async function startServer() {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const role: PrototypeUserRole = body.role === 'PETUGAS' ? 'PETUGAS' : 'PENDAKI';
     const isDemo = Boolean(body.isDemo);
-    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-    const password = typeof body.password === 'string' ? body.password : '';
+    const rawEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const customName = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
 
-    if (!isDemo) {
-      if (!email || !email.includes('@')) {
-        res.status(400).json({ ok: false, message: 'Masukkan alamat email yang valid.' });
-        return;
-      }
-      if (password.trim().length < 6) {
-        res.status(400).json({ ok: false, message: 'Kata sandi minimal 6 karakter.' });
-        return;
-      }
-      if (role === 'PETUGAS') {
-        const expectedOfficerCode = process.env.OFFICER_PASSCODE?.trim();
-        if (expectedOfficerCode && !timingSafeComparePlain(password, expectedOfficerCode)) {
-          res.status(401).json({
-            ok: false,
-            message: 'Kredensial Petugas tidak valid.',
-          });
-          return;
-        }
-      }
-    }
+    const normalizedInputEmail = rawEmail
+      ? rawEmail.includes('@')
+        ? rawEmail
+        : `${rawEmail.replace(/\s+/g, '.')}@huluguard.id`
+      : '';
 
     const token = crypto.randomBytes(24).toString('hex');
     const cleanEmail =
-      email || (role === 'PETUGAS' ? 'ranger.basecamp@huluguard.id' : 'pendaki@huluguard.id');
+      normalizedInputEmail ||
+      (role === 'PETUGAS' ? 'ranger.basecamp@huluguard.id' : 'pendaki@huluguard.id');
     const nameFromEmail = cleanEmail
       .split('@')[0]
       .replace(/[._-]+/g, ' ')
@@ -1969,11 +1955,13 @@ async function startServer() {
       role,
       user_id: `${role.toLowerCase()}-${deterministicHash}`,
       hiker_id: role === 'PENDAKI' ? `HGR-${deterministicHash}` : undefined,
-      display_name: isDemo
-        ? role === 'PETUGAS'
-          ? 'Ranger Surya Handoko'
-          : 'Raka Pratama'
-        : nameFromEmail || (role === 'PETUGAS' ? 'Petugas Basecamp' : 'Pendaki HuluGuard'),
+      display_name:
+        customName ||
+        (isDemo
+          ? role === 'PETUGAS'
+            ? 'Ranger Surya Handoko'
+            : 'Raka Pratama'
+          : nameFromEmail || (role === 'PETUGAS' ? 'Petugas Basecamp' : 'Pendaki HuluGuard')),
       email: cleanEmail,
       post_name: role === 'PETUGAS' ? 'Pos Basecamp Cibodas' : undefined,
       token,

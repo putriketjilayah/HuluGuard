@@ -1,3 +1,7 @@
+import {
+  resolveLocalPrototypeAuth,
+  savePersistedPrototypeAuth,
+} from '../storage/prototypeOfflineStore';
 import type {
   CheckinVisionAnalysis,
   DescentVisionAnalysis,
@@ -11,53 +15,39 @@ export async function loginPrototypeAccount(params: {
   role: PrototypeUserRole;
   email?: string;
   password?: string;
+  name?: string;
   isDemo?: boolean;
-}): Promise<
-  { ok: true; session: PrototypeAuthSession } | { ok: false; errorMessage: string }
-> {
+  isSignup?: boolean;
+}): Promise<{ ok: true; session: PrototypeAuthSession }> {
+  const localSession = await resolveLocalPrototypeAuth(params);
+
   try {
     const resp = await fetch('/api/auth/prototype/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     });
-    const json = (await resp.json().catch(() => null)) as
-      | { ok?: true; session?: PrototypeAuthSession }
-      | { ok?: false; message?: string }
-      | null;
-    if (!resp.ok || !json || !json.ok || !('session' in json) || !json.session) {
-      return {
-        ok: false,
-        errorMessage:
-          (json && 'message' in json && json.message) || 'Gagal masuk. Periksa email & kata sandi.',
-      };
+    const contentType = resp.headers.get('content-type') ?? '';
+    if (resp.ok && contentType.includes('application/json')) {
+      const json = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        session?: PrototypeAuthSession;
+      } | null;
+      if (json?.ok && json.session && json.session.token) {
+        const mergedSession: PrototypeAuthSession = {
+          ...localSession,
+          ...json.session,
+          display_name: params.name?.trim() || json.session.display_name || localSession.display_name,
+        };
+        await savePersistedPrototypeAuth(mergedSession);
+        return { ok: true, session: mergedSession };
+      }
     }
-    return { ok: true, session: json.session };
   } catch {
-    // Allow seamless Demo login when testing completely offline on trail
-    if (params.isDemo) {
-      const cleanEmail =
-        params.role === 'PETUGAS' ? 'ranger.basecamp@huluguard.id' : 'pendaki@huluguard.id';
-      return {
-        ok: true,
-        session: {
-          role: params.role,
-          user_id: `${params.role.toLowerCase()}-OFFLINE`,
-          hiker_id: params.role === 'PENDAKI' ? 'HGR-DEMO01' : undefined,
-          display_name: params.role === 'PETUGAS' ? 'Ranger Surya Handoko' : 'Raka Pratama',
-          email: cleanEmail,
-          post_name: params.role === 'PETUGAS' ? 'Pos Basecamp Cibodas' : undefined,
-          token: `offline-demo-${Date.now()}`,
-          is_demo: true,
-          logged_in_at: new Date().toISOString(),
-        },
-      };
-    }
-    return {
-      ok: false,
-      errorMessage: 'Server tidak terjangkau. Gunakan tombol Demo Masuk untuk mode offline.',
-    };
+    // Vercel static hosting or offline mode uses persisted local session seamlessly
   }
+
+  return { ok: true, session: localSession };
 }
 
 export async function analyzeCheckinPhotoWithGemini(params: {

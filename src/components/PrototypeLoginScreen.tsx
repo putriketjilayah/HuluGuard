@@ -6,10 +6,12 @@ import {
   Lock,
   Mail,
   ShieldCheck,
+  User,
   UserCheck,
   Users,
 } from 'lucide-react';
 import { loginPrototypeAccount } from '../services/geminiVisionService';
+import { DEMO_PROTOTYPE_ACCOUNTS } from '../storage/prototypeOfflineStore';
 import type { PrototypeAuthSession, PrototypeUserRole } from '../types/prototype';
 
 interface PrototypeLoginScreenProps {
@@ -76,35 +78,38 @@ function MountainTrailIllustration() {
 
 export function PrototypeLoginScreen({ onLoginSuccess }: PrototypeLoginScreenProps) {
   const [selectedRole, setSelectedRole] = useState<PrototypeUserRole>('PENDAKI');
+  const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isRegisterMode, setIsRegisterMode] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [helperNotice, setHelperNotice] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMessage(null);
-    setIsSubmitting(true);
+    setHelperNotice(null);
 
-    const res = await loginPrototypeAccount({
-      role: selectedRole,
-      email,
-      password,
-      isDemo: false,
-    });
-
-    setIsSubmitting(false);
-    if (!res.ok) {
-      setErrorMessage(res.errorMessage);
+    if (!email.trim()) {
+      setHelperNotice('Masukkan email atau gunakan tombol Masuk Demo di bawah.');
       return;
     }
+
+    setIsSubmitting(true);
+    const res = await loginPrototypeAccount({
+      role: selectedRole,
+      name: isRegisterMode ? fullName.trim() || undefined : undefined,
+      email: email.trim(),
+      password: password || 'demo123',
+      isDemo: false,
+      isSignup: isRegisterMode,
+    });
+    setIsSubmitting(false);
     onLoginSuccess(res.session);
   };
 
   const handleDemoLogin = async (role: PrototypeUserRole) => {
-    setErrorMessage(null);
+    setHelperNotice(null);
     setSelectedRole(role);
     setIsSubmitting(true);
     const res = await loginPrototypeAccount({
@@ -112,11 +117,18 @@ export function PrototypeLoginScreen({ onLoginSuccess }: PrototypeLoginScreenPro
       isDemo: true,
     });
     setIsSubmitting(false);
-    if (!res.ok) {
-      setErrorMessage(res.errorMessage);
-      return;
-    }
     onLoginSuccess(res.session);
+  };
+
+  const handleFillDemoAccount = (role: PrototypeUserRole) => {
+    const account = DEMO_PROTOTYPE_ACCOUNTS[role];
+    setSelectedRole(role);
+    setEmail(account.email);
+    setPassword(account.password);
+    if (isRegisterMode) {
+      setFullName(account.name);
+    }
+    setHelperNotice(null);
   };
 
   return (
@@ -145,7 +157,11 @@ export function PrototypeLoginScreen({ onLoginSuccess }: PrototypeLoginScreenPro
           {/* Greeting */}
           <div className="space-y-1 pt-1">
             <h1 className="text-[24px] font-bold leading-tight tracking-tight text-[#1B3B2B]">
-              {isRegisterMode ? 'Buat akun pendaki' : 'Selamat datang kembali'}
+              {isRegisterMode
+                ? selectedRole === 'PETUGAS'
+                  ? 'Daftar akun petugas'
+                  : 'Daftar akun pendaki'
+                : 'Selamat datang kembali'}
             </h1>
             <p className="text-sm text-[#5C6F63]">
               {selectedRole === 'PENDAKI'
@@ -166,7 +182,7 @@ export function PrototypeLoginScreen({ onLoginSuccess }: PrototypeLoginScreenPro
               aria-selected={selectedRole === 'PENDAKI'}
               onClick={() => {
                 setSelectedRole('PENDAKI');
-                setErrorMessage(null);
+                setHelperNotice(null);
               }}
               className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition ${
                 selectedRole === 'PENDAKI'
@@ -184,8 +200,7 @@ export function PrototypeLoginScreen({ onLoginSuccess }: PrototypeLoginScreenPro
               aria-selected={selectedRole === 'PETUGAS'}
               onClick={() => {
                 setSelectedRole('PETUGAS');
-                setIsRegisterMode(false);
-                setErrorMessage(null);
+                setHelperNotice(null);
               }}
               className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition ${
                 selectedRole === 'PETUGAS'
@@ -200,12 +215,35 @@ export function PrototypeLoginScreen({ onLoginSuccess }: PrototypeLoginScreenPro
 
           {selectedRole === 'PETUGAS' && (
             <p className="rounded-xl border border-[#DCE4D5] bg-[#E8F0E4]/65 px-3 py-2 text-[11px] text-[#1B3B2B]">
-              Portal khusus Petugas (Ranger / Guide / Basecamp) untuk memindai QR Check-in &amp; memverifikasi foto Descent sebelum-sesudah.
+              Portal Petugas (Ranger / Guide / Basecamp) untuk memindai QR Check-in &amp; memverifikasi foto Descent sebelum-sesudah.
             </p>
           )}
 
-          {/* Email & Password Form */}
-          <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
+          {/* Email & Password Form (No strict HTML5 blocker for demo resilience) */}
+          <form noValidate onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
+            {isRegisterMode && (
+              <label className="block space-y-1">
+                <span className="text-xs font-semibold text-[#1B3B2B]">Nama lengkap</span>
+                <div className="relative">
+                  <User
+                    className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#5C6F63]"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    placeholder={
+                      selectedRole === 'PETUGAS'
+                        ? 'Nama petugas basecamp'
+                        : 'Nama lengkap pendaki'
+                    }
+                    className="min-h-[46px] w-full rounded-xl border border-[#DCE3D6] bg-white pl-10 pr-3.5 text-sm text-[#1B3B2B] placeholder:text-[#8E9E93] focus:border-[#1B3B2B] focus:outline-none"
+                  />
+                </div>
+              </label>
+            )}
+
             <label className="block space-y-1">
               <span className="text-xs font-semibold text-[#1B3B2B]">Email</span>
               <div className="relative">
@@ -214,8 +252,9 @@ export function PrototypeLoginScreen({ onLoginSuccess }: PrototypeLoginScreenPro
                   aria-hidden="true"
                 />
                 <input
-                  type="email"
-                  required
+                  type="text"
+                  inputMode="email"
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder={
@@ -237,8 +276,7 @@ export function PrototypeLoginScreen({ onLoginSuccess }: PrototypeLoginScreenPro
                 />
                 <input
                   type={showPassword ? 'text' : 'password'}
-                  required
-                  minLength={6}
+                  autoComplete={isRegisterMode ? 'new-password' : 'current-password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Masukkan kata sandi"
@@ -260,12 +298,16 @@ export function PrototypeLoginScreen({ onLoginSuccess }: PrototypeLoginScreenPro
             </label>
 
             <div className="flex items-center justify-between text-xs">
-              <span className="text-[11px] text-[#5C6F63]">Min. 6 karakter · Persisten offline</span>
+              <span className="text-[11px] text-[#5C6F63]">
+                {isRegisterMode
+                  ? 'Akun baru otomatis tersimpan & masuk'
+                  : 'Akun baru otomatis terdaftar saat masuk'}
+              </span>
               <button
                 type="button"
                 onClick={() =>
-                  setErrorMessage(
-                    'Untuk demo cepat atau reset lokal, gunakan tombol Demo Masuk di bawah.'
+                  setHelperNotice(
+                    'Ketuk salah satu akun contoh di bawah atau gunakan tombol Masuk Demo.'
                   )
                 }
                 className="font-semibold text-[#1B3B2B] hover:underline"
@@ -274,12 +316,12 @@ export function PrototypeLoginScreen({ onLoginSuccess }: PrototypeLoginScreenPro
               </button>
             </div>
 
-            {errorMessage && (
+            {helperNotice && (
               <p
-                role="alert"
-                className="rounded-xl border border-[#B34232]/30 bg-[#FDF1EF] px-3 py-2 text-xs font-medium text-[#B34232]"
+                role="status"
+                className="rounded-xl border border-[#1B3B2B]/20 bg-[#E8F0E4] px-3 py-2 text-xs font-medium text-[#1B3B2B]"
               >
-                {errorMessage}
+                {helperNotice}
               </p>
             )}
 
@@ -309,7 +351,7 @@ export function PrototypeLoginScreen({ onLoginSuccess }: PrototypeLoginScreenPro
                 className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-[#C8E3A6] px-3 py-2 text-xs font-bold text-[#1B3B2B] transition hover:bg-[#BAE08F] disabled:opacity-60"
               >
                 <UserCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>Demo Masuk Pendaki</span>
+                <span>Masuk Demo Pendaki</span>
               </button>
 
               <button
@@ -319,23 +361,71 @@ export function PrototypeLoginScreen({ onLoginSuccess }: PrototypeLoginScreenPro
                 className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-[#1B3B2B]/20 bg-[#E8F0E4] px-3 py-2 text-xs font-bold text-[#1B3B2B] transition hover:bg-[#DAE7D4] disabled:opacity-60"
               >
                 <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>Demo Masuk Petugas</span>
+                <span>Masuk Demo Petugas</span>
               </button>
             </div>
           </div>
 
-          {selectedRole === 'PENDAKI' && (
-            <p className="text-center text-xs text-[#5C6F63]">
-              {isRegisterMode ? 'Sudah punya akun?' : 'Belum punya akun?'}{' '}
+          <p className="text-center text-xs text-[#5C6F63]">
+            {isRegisterMode ? 'Sudah punya akun?' : 'Belum punya akun?'}{' '}
+            <button
+              type="button"
+              onClick={() => {
+                setIsRegisterMode((prev) => !prev);
+                setHelperNotice(null);
+              }}
+              className="font-bold text-[#1B3B2B] hover:underline"
+            >
+              {isRegisterMode ? 'Masuk sekarang' : 'Daftar sekarang'}
+            </button>
+          </p>
+
+          {/* Clear Demo Account Credentials Card */}
+          <section
+            aria-label="Contoh Akun Demo"
+            className="rounded-2xl border border-[#DCE4D5] bg-white p-3 text-left"
+          >
+            <p className="text-[11px] font-bold uppercase tracking-wider text-[#5C6F63]">
+              Contoh Akun Demo (Ketuk untuk isi form)
+            </p>
+            <div className="mt-2 grid grid-cols-1 gap-2">
               <button
                 type="button"
-                onClick={() => setIsRegisterMode((prev) => !prev)}
-                className="font-bold text-[#1B3B2B] hover:underline"
+                onClick={() => handleFillDemoAccount('PENDAKI')}
+                className="flex items-center justify-between gap-2 rounded-xl border border-[#E3E7DE] bg-[#F8F9F5] px-3 py-2 text-left transition hover:border-[#1B3B2B]/35"
               >
-                {isRegisterMode ? 'Masuk sekarang' : 'Daftar sekarang'}
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-[#1B3B2B]">
+                    Pendaki · {DEMO_PROTOTYPE_ACCOUNTS.PENDAKI.email}
+                  </p>
+                  <p className="font-mono text-[11px] text-[#5C6F63]">
+                    Kata sandi: {DEMO_PROTOTYPE_ACCOUNTS.PENDAKI.password}
+                  </p>
+                </div>
+                <span className="shrink-0 rounded-full bg-[#C8E3A6] px-2.5 py-0.5 text-[10px] font-bold text-[#1B3B2B]">
+                  Isi Form
+                </span>
               </button>
-            </p>
-          )}
+
+              <button
+                type="button"
+                onClick={() => handleFillDemoAccount('PETUGAS')}
+                className="flex items-center justify-between gap-2 rounded-xl border border-[#E3E7DE] bg-[#F8F9F5] px-3 py-2 text-left transition hover:border-[#1B3B2B]/35"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-[#1B3B2B]">
+                    Petugas · {DEMO_PROTOTYPE_ACCOUNTS.PETUGAS.email}
+                  </p>
+                  <p className="font-mono text-[11px] text-[#5C6F63]">
+                    Kata sandi: {DEMO_PROTOTYPE_ACCOUNTS.PETUGAS.password}
+                  </p>
+                </div>
+                <span className="shrink-0 rounded-full bg-[#E8F0E4] px-2.5 py-0.5 text-[10px] font-bold text-[#1B3B2B]">
+                  Isi Form
+                </span>
+              </button>
+            </div>
+          </section>
         </div>
 
         {/* Bottom Footer Caption + Transparent AI Note */}

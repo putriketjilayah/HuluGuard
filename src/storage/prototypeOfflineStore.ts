@@ -1,16 +1,46 @@
-import type { GroupVerificationSession, PrototypeAuthSession } from '../types/prototype';
+import type {
+  GroupVerificationSession,
+  PrototypeAuthSession,
+  PrototypeRegisteredUser,
+  PrototypeUserRole,
+} from '../types/prototype';
 
 const DB_NAME = 'huluguard_prototype_offline_v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const SESSIONS_STORE = 'hiker_sessions';
 const DRAFT_STORE = 'draft_state';
 const AUTH_STORE = 'auth_state';
+const USERS_STORE = 'prototype_users';
 const ACTIVE_DRAFT_KEY = 'active_session_id';
 const ACTIVE_AUTH_KEY = 'current_user';
 
 const LS_SESSIONS_KEY = 'huluguard.semifinal.live_sessions.v1';
 const LS_ACTIVE_SESSION_KEY = 'huluguard.semifinal.active_session_id.v1';
 const LS_AUTH_KEY = 'huluguard.semifinal.auth_session.v1';
+const LS_USERS_KEY = 'huluguard.semifinal.users.v1';
+
+export const DEMO_PROTOTYPE_ACCOUNTS: Record<PrototypeUserRole, PrototypeRegisteredUser> = {
+  PENDAKI: {
+    id: 'pendaki-294624',
+    hiker_id: 'HGR-294624',
+    role: 'PENDAKI',
+    name: 'Raka Pratama',
+    email: 'pendaki@huluguard.id',
+    password: 'pendaki123',
+    is_demo: true,
+    created_at: '2026-11-01T06:00:00.000Z',
+  },
+  PETUGAS: {
+    id: 'petugas-810342',
+    role: 'PETUGAS',
+    name: 'Ranger Surya Handoko',
+    email: 'ranger.basecamp@huluguard.id',
+    password: 'petugas123',
+    post_name: 'Pos Basecamp Cibodas',
+    is_demo: true,
+    created_at: '2026-11-01T06:00:00.000Z',
+  },
+};
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -30,6 +60,9 @@ function openOfflineDb(): Promise<IDBDatabase> | null {
       }
       if (!db.objectStoreNames.contains(AUTH_STORE)) {
         db.createObjectStore(AUTH_STORE, { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains(USERS_STORE)) {
+        db.createObjectStore(USERS_STORE, { keyPath: 'id' });
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -261,4 +294,154 @@ export async function loadPersistedPrototypeAuth(): Promise<PrototypeAuthSession
   } catch {
     return lsAuth;
   }
+}
+
+function deterministicHex6(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0xdeadbeef;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const combined = ((h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16)).slice(0, 6);
+  return combined.toUpperCase();
+}
+
+function deriveNameFromEmail(email: string, role: PrototypeUserRole): string {
+  const local = email.split('@')[0] ?? '';
+  const cleaned = local
+    .replace(/[._-]+/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase())
+    .trim();
+  if (cleaned) return cleaned;
+  return role === 'PETUGAS' ? 'Petugas Basecamp' : 'Pendaki HuluGuard';
+}
+
+function readRegisteredUsersSync(): PrototypeRegisteredUser[] {
+  const defaults = [DEMO_PROTOTYPE_ACCOUNTS.PENDAKI, DEMO_PROTOTYPE_ACCOUNTS.PETUGAS];
+  if (typeof window === 'undefined') return defaults;
+  try {
+    const raw = window.localStorage.getItem(LS_USERS_KEY);
+    if (!raw) {
+      window.localStorage.setItem(LS_USERS_KEY, JSON.stringify(defaults));
+      return defaults;
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      window.localStorage.setItem(LS_USERS_KEY, JSON.stringify(defaults));
+      return defaults;
+    }
+    const byKey = new Map<string, PrototypeRegisteredUser>();
+    for (const d of defaults) {
+      byKey.set(`${d.role}:${d.email.toLowerCase()}`, d);
+    }
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as PrototypeRegisteredUser).email === 'string' &&
+        typeof (item as PrototypeRegisteredUser).role === 'string'
+      ) {
+        const u = item as PrototypeRegisteredUser;
+        byKey.set(`${u.role}:${u.email.toLowerCase()}`, u);
+      }
+    }
+    return Array.from(byKey.values());
+  } catch {
+    return defaults;
+  }
+}
+
+async function persistRegisteredUser(user: PrototypeRegisteredUser, allUsers: PrototypeRegisteredUser[]): Promise<void> {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(LS_USERS_KEY, JSON.stringify(allUsers));
+    } catch {
+      // Ignore quota issue
+    }
+  }
+  try {
+    const db = await openOfflineDb();
+    if (!db) return;
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(USERS_STORE, 'readwrite');
+      tx.objectStore(USERS_STORE).put(user);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Fallback remains in localStorage
+  }
+}
+
+export async function resolveLocalPrototypeAuth(params: {
+  role: PrototypeUserRole;
+  email?: string;
+  password?: string;
+  name?: string;
+  isDemo?: boolean;
+  isSignup?: boolean;
+}): Promise<PrototypeAuthSession> {
+  const role: PrototypeUserRole = params.role === 'PETUGAS' ? 'PETUGAS' : 'PENDAKI';
+  const demoTemplate = DEMO_PROTOTYPE_ACCOUNTS[role];
+  const rawEmail = (params.email ?? '').trim();
+  const normalizedEmail = params.isDemo || !rawEmail
+    ? demoTemplate.email
+    : rawEmail.includes('@')
+    ? rawEmail.toLowerCase()
+    : `${rawEmail.toLowerCase().replace(/\s+/g, '.')}@huluguard.id`;
+
+  const existingUsers = readRegisteredUsersSync();
+  const existingIndex = existingUsers.findIndex(
+    (u) => u.role === role && u.email.toLowerCase() === normalizedEmail
+  );
+
+  let targetUser: PrototypeRegisteredUser;
+  const trimmedName = (params.name ?? '').trim();
+  const cleanPassword = (params.password ?? '').trim() || demoTemplate.password;
+
+  if (existingIndex >= 0) {
+    const prev = existingUsers[existingIndex];
+    targetUser = {
+      ...prev,
+      name: trimmedName || prev.name,
+      password: params.password && params.password.trim() ? params.password.trim() : prev.password,
+      is_demo: Boolean(params.isDemo || prev.is_demo),
+    };
+    existingUsers[existingIndex] = targetUser;
+  } else {
+    const code = deterministicHex6(`${role}:${normalizedEmail}`);
+    targetUser = {
+      id: `${role.toLowerCase()}-${code}`,
+      hiker_id: role === 'PENDAKI' ? `HGR-${code}` : undefined,
+      role,
+      name: trimmedName || (params.isDemo ? demoTemplate.name : deriveNameFromEmail(normalizedEmail, role)),
+      email: normalizedEmail,
+      password: cleanPassword,
+      post_name: role === 'PETUGAS' ? 'Pos Basecamp Cibodas' : undefined,
+      is_demo: Boolean(params.isDemo),
+      created_at: new Date().toISOString(),
+    };
+    existingUsers.push(targetUser);
+  }
+
+  await persistRegisteredUser(targetUser, existingUsers);
+
+  const authSession: PrototypeAuthSession = {
+    role: targetUser.role,
+    user_id: targetUser.id,
+    hiker_id: targetUser.hiker_id,
+    display_name: targetUser.name,
+    email: targetUser.email,
+    post_name: targetUser.post_name,
+    token: `local-session-${targetUser.id}-${Date.now()}`,
+    is_demo: Boolean(params.isDemo || targetUser.is_demo),
+    logged_in_at: new Date().toISOString(),
+  };
+
+  await savePersistedPrototypeAuth(authSession);
+  return authSession;
 }

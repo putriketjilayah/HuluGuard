@@ -36,6 +36,18 @@ export interface PrototypeAuthSession {
   logged_in_at: string;
 }
 
+export interface PrototypeRegisteredUser {
+  id: string;
+  hiker_id?: string;
+  role: PrototypeUserRole;
+  name: string;
+  email: string;
+  password: string;
+  post_name?: string;
+  is_demo?: boolean;
+  created_at: string;
+}
+
 export interface ExpectedWasteEntry {
   id: string;
   category: WasteCategoryId;

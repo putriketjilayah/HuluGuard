@@ -135,7 +135,7 @@ export function getConfiguredGeminiClient():
 
 export function isTransientVisionError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /503|UNAVAILABLE|high demand|500|INTERNAL|ECONNRESET|ETIMEDOUT|temporarily unavailable/i.test(
+  return /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|quota|500|INTERNAL|ECONNRESET|ETIMEDOUT|temporarily unavailable/i.test(
     msg
   );
 }
@@ -149,8 +149,8 @@ export async function generateGeminiVisionWithRetry(
 ): Promise<{ response: GenerateContentResponse; modelUsed: string }> {
   const attempts: Array<{ model: string; delayMs: number; useLowThinking: boolean }> = [
     { model: GEMINI_VISION_MODEL, delayMs: 0, useLowThinking: true },
-    { model: GEMINI_VISION_MODEL, delayMs: 900, useLowThinking: true },
     { model: GEMINI_VISION_FALLBACK_MODEL, delayMs: 400, useLowThinking: false },
+    { model: GEMINI_VISION_FALLBACK_MODEL, delayMs: 1200, useLowThinking: false },
   ];
 
   let lastError: unknown;
@@ -193,14 +193,15 @@ export function mapGeminiErrorResponse(err: unknown): { status: number; message:
   if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
     return {
       status: 429,
-      message: 'Layanan analisis foto sedang padat sementara. Coba lagi sebentar.',
+      message:
+        'Kuota pemindaian otomatis server sedang penuh atau batas harian tercapai. Tunggu beberapa saat lalu ketuk Periksa Ulang, atau tambah item secara manual di bawah.',
     };
   }
   if (isTransientVisionError(err)) {
     return {
       status: 503,
       message:
-        'Server analisis foto sedang sibuk sementara. Tunggu beberapa detik lalu ketuk Periksa Ulang.',
+        'Server analisis foto sedang mengalami lonjakan antrean sementara. Tunggu beberapa detik lalu ketuk Periksa Ulang.',
     };
   }
   if (/404|NOT_FOUND/i.test(msg)) {

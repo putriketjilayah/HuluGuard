@@ -1129,12 +1129,28 @@ export function HikerWorkspace({
                   className="flex items-start gap-2.5 rounded-2xl border border-[#B34232]/30 bg-[#FDF1EF] p-3 text-xs text-[#B34232]"
                 >
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                  <div>
-                    <p className="font-bold">Pemeriksaan Foto Memerlukan Perhatian</p>
-                    <p className="mt-0.5">{checkinError}</p>
-                    <p className="mt-1 text-[11px] text-[#5C6F63]">
-                      Kamu tetap bisa menambahkan atau mengoreksi item secara manual di bawah.
-                    </p>
+                  <div className="flex-1 space-y-2">
+                    <div>
+                      <p className="font-bold">Pemeriksaan Foto Memerlukan Perhatian</p>
+                      <p className="mt-0.5">{checkinError}</p>
+                      <p className="mt-1 text-[11px] text-[#5C6F63]">
+                        Kamu tetap bisa menambahkan atau mengoreksi item secara manual di bawah.
+                      </p>
+                    </div>
+                    {checkinPhotoUrls.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={isAnalyzingCheckin}
+                        onClick={() => void processCheckinImages(checkinPhotoUrls)}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#1B3B2B] px-3 py-1.5 text-[11px] font-bold text-[#F8F9F5] transition hover:bg-[#142D20] disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${isAnalyzingCheckin ? 'animate-spin' : ''}`}
+                          aria-hidden="true"
+                        />
+                        <span>Coba Periksa Ulang</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

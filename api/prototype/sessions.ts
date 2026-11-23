@@ -23,6 +23,14 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
   if (req.method === 'POST') {
     const body = (await readJsonBody(req)) as Partial<GroupVerificationSession>;
     const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `hg-${Date.now()}`;
+    const sanitizePhotoArray = (val: unknown): string[] =>
+      Array.isArray(val)
+        ? val.filter((u): u is string => typeof u === 'string' && u.startsWith('data:image/')).slice(0, 6)
+        : [];
+
+    const checkinPhotoUrls = sanitizePhotoArray(body.checkin_photo_urls);
+    const descentPhotoUrls = sanitizePhotoArray(body.descent_photo_urls);
+
     const record: GroupVerificationSession = {
       id,
       hiker_id: typeof body.hiker_id === 'string' ? body.hiker_id : undefined,
@@ -39,10 +47,18 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
       mountain_name: typeof body.mountain_name === 'string' ? body.mountain_name : '',
       trail_name: typeof body.trail_name === 'string' ? body.trail_name : '',
       expedition_stage: body.expedition_stage ?? 'CLEARED',
+      checkin_code: typeof body.checkin_code === 'string' ? body.checkin_code : undefined,
+      descent_code: typeof body.descent_code === 'string' ? body.descent_code : undefined,
       checkin_photo_url:
-        typeof body.checkin_photo_url === 'string' ? body.checkin_photo_url : null,
+        typeof body.checkin_photo_url === 'string'
+          ? body.checkin_photo_url
+          : checkinPhotoUrls[0] ?? null,
+      checkin_photo_urls: checkinPhotoUrls.length > 0 ? checkinPhotoUrls : undefined,
       descent_photo_url:
-        typeof body.descent_photo_url === 'string' ? body.descent_photo_url : null,
+        typeof body.descent_photo_url === 'string'
+          ? body.descent_photo_url
+          : descentPhotoUrls[0] ?? null,
+      descent_photo_urls: descentPhotoUrls.length > 0 ? descentPhotoUrls : undefined,
       checkin_analysis: body.checkin_analysis ?? null,
       expected_waste_list: Array.isArray(body.expected_waste_list) ? body.expected_waste_list : [],
       excluded_reusable_gear: Array.isArray(body.excluded_reusable_gear)

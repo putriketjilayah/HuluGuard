@@ -1,16 +1,18 @@
 import type {
   GroupVerificationSession,
   PrototypeAuthSession,
+  PrototypeNotification,
   PrototypeRegisteredUser,
   PrototypeUserRole,
 } from '../types/prototype';
 
 const DB_NAME = 'huluguard_prototype_offline_v1';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const SESSIONS_STORE = 'hiker_sessions';
 const DRAFT_STORE = 'draft_state';
 const AUTH_STORE = 'auth_state';
 const USERS_STORE = 'prototype_users';
+const NOTIFS_STORE = 'notifications';
 const ACTIVE_DRAFT_KEY = 'active_session_id';
 const ACTIVE_AUTH_KEY = 'current_user';
 
@@ -18,6 +20,7 @@ const LS_SESSIONS_KEY = 'huluguard.semifinal.live_sessions.v1';
 const LS_ACTIVE_SESSION_KEY = 'huluguard.semifinal.active_session_id.v1';
 const LS_AUTH_KEY = 'huluguard.semifinal.auth_session.v1';
 const LS_USERS_KEY = 'huluguard.semifinal.users.v1';
+const LS_NOTIFS_KEY = 'huluguard.semifinal.notifications.v1';
 
 export const DEMO_PROTOTYPE_ACCOUNTS: Record<PrototypeUserRole, PrototypeRegisteredUser> = {
   PENDAKI: {
@@ -37,6 +40,7 @@ export const DEMO_PROTOTYPE_ACCOUNTS: Record<PrototypeUserRole, PrototypeRegiste
     email: 'ranger.basecamp@huluguard.id',
     password: 'petugas123',
     post_name: 'Pos Basecamp Cibodas',
+    notify_discrepancy: true,
     is_demo: true,
     created_at: '2026-11-01T06:00:00.000Z',
   },
@@ -63,6 +67,9 @@ function openOfflineDb(): Promise<IDBDatabase> | null {
       }
       if (!db.objectStoreNames.contains(USERS_STORE)) {
         db.createObjectStore(USERS_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(NOTIFS_STORE)) {
+        db.createObjectStore(NOTIFS_STORE, { keyPath: 'id' });
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -436,7 +443,11 @@ export async function resolveLocalPrototypeAuth(params: {
     hiker_id: targetUser.hiker_id,
     display_name: targetUser.name,
     email: targetUser.email,
+    phone: targetUser.phone,
+    city: targetUser.city,
+    emergency_contact: targetUser.emergency_contact,
     post_name: targetUser.post_name,
+    notify_discrepancy: targetUser.notify_discrepancy ?? true,
     token: `local-session-${targetUser.id}-${Date.now()}`,
     is_demo: Boolean(params.isDemo || targetUser.is_demo),
     logged_in_at: new Date().toISOString(),
@@ -444,4 +455,281 @@ export async function resolveLocalPrototypeAuth(params: {
 
   await savePersistedPrototypeAuth(authSession);
   return authSession;
+}
+
+export async function updateLocalPrototypeProfile(
+  session: PrototypeAuthSession,
+  updates: {
+    display_name?: string;
+    phone?: string;
+    city?: string;
+    emergency_contact?: string;
+    post_name?: string;
+    notify_discrepancy?: boolean;
+  }
+): Promise<PrototypeAuthSession> {
+  const nextSession: PrototypeAuthSession = {
+    ...session,
+    display_name:
+      updates.display_name !== undefined && updates.display_name.trim()
+        ? updates.display_name.trim()
+        : session.display_name,
+    phone: updates.phone !== undefined ? updates.phone.trim() : session.phone,
+    city: updates.city !== undefined ? updates.city.trim() : session.city,
+    emergency_contact:
+      updates.emergency_contact !== undefined
+        ? updates.emergency_contact.trim()
+        : session.emergency_contact,
+    post_name:
+      updates.post_name !== undefined && updates.post_name.trim()
+        ? updates.post_name.trim()
+        : session.post_name,
+    notify_discrepancy:
+      updates.notify_discrepancy !== undefined
+        ? updates.notify_discrepancy
+        : session.notify_discrepancy,
+  };
+
+  const users = readRegisteredUsersSync();
+  const idx = users.findIndex(
+    (u) => u.role === session.role && u.email.toLowerCase() === session.email.toLowerCase()
+  );
+  if (idx >= 0) {
+    const updatedUser: PrototypeRegisteredUser = {
+      ...users[idx],
+      name: nextSession.display_name,
+      phone: nextSession.phone,
+      city: nextSession.city,
+      emergency_contact: nextSession.emergency_contact,
+      post_name: nextSession.post_name,
+      notify_discrepancy: nextSession.notify_discrepancy,
+    };
+    users[idx] = updatedUser;
+    await persistRegisteredUser(updatedUser, users);
+  }
+
+  await savePersistedPrototypeAuth(nextSession);
+  return nextSession;
+}
+
+export async function clearCompletedSessionPhotos(
+  email: string,
+  hikerId?: string
+): Promise<{ clearedCount: number; updatedSessions: GroupVerificationSession[] }> {
+  const current = await loadPersistedPrototypeSessions();
+  let clearedCount = 0;
+  const emailLower = email.toLowerCase();
+
+  const updatedSessions = current.map((s) => {
+    const belongs =
+      (s.hiker_email && s.hiker_email.toLowerCase() === emailLower) ||
+      (hikerId && s.hiker_id === hikerId);
+    const hasPhotos = Boolean(
+      s.checkin_photo_url ||
+        s.descent_photo_url ||
+        (s.checkin_photo_urls && s.checkin_photo_urls.length > 0) ||
+        (s.descent_photo_urls && s.descent_photo_urls.length > 0)
+    );
+    if (belongs && s.expedition_stage === 'CLEARED' && hasPhotos) {
+      clearedCount += 1;
+      return {
+        ...s,
+        checkin_photo_url: null,
+        checkin_photo_urls: [],
+        descent_photo_url: null,
+        descent_photo_urls: [],
+      };
+    }
+    return s;
+  });
+
+  writeLocalStorageMirror(updatedSessions);
+  try {
+    const db = await openOfflineDb();
+    if (db) {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(SESSIONS_STORE, 'readwrite');
+        const store = tx.objectStore(SESSIONS_STORE);
+        for (const s of updatedSessions) {
+          store.put(s);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+  } catch {
+    // Ignore IDB errors
+  }
+
+  return { clearedCount, updatedSessions };
+}
+
+export async function deleteLocalPrototypeAccount(
+  session: PrototypeAuthSession
+): Promise<GroupVerificationSession[]> {
+  const emailLower = session.email.toLowerCase();
+  const remainingUsers = readRegisteredUsersSync().filter(
+    (u) => !(u.role === session.role && u.email.toLowerCase() === emailLower)
+  );
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(LS_USERS_KEY, JSON.stringify(remainingUsers));
+    } catch {
+      // Ignore quota issue
+    }
+  }
+
+  const allSessions = await loadPersistedPrototypeSessions();
+  const remainingSessions = allSessions.filter(
+    (s) =>
+      !(
+        (s.hiker_email && s.hiker_email.toLowerCase() === emailLower) ||
+        (session.hiker_id && s.hiker_id === session.hiker_id)
+      )
+  );
+  writeLocalStorageMirror(remainingSessions);
+
+  const notifs = readLocalNotifsSync().filter(
+    (n) =>
+      !(
+        n.recipient_role === session.role &&
+        ((n.recipient_email && n.recipient_email.toLowerCase() === emailLower) ||
+          (session.hiker_id && n.recipient_hiker_id === session.hiker_id))
+      )
+  );
+  writeLocalNotifsMirror(notifs);
+
+  try {
+    const db = await openOfflineDb();
+    if (db) {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction([USERS_STORE, SESSIONS_STORE, NOTIFS_STORE], 'readwrite');
+        tx.objectStore(USERS_STORE).delete(session.user_id);
+        for (const s of allSessions) {
+          if (
+            (s.hiker_email && s.hiker_email.toLowerCase() === emailLower) ||
+            (session.hiker_id && s.hiker_id === session.hiker_id)
+          ) {
+            tx.objectStore(SESSIONS_STORE).delete(s.id);
+          }
+        }
+        for (const n of readLocalNotifsSync()) {
+          if (n.recipient_email?.toLowerCase() === emailLower) {
+            tx.objectStore(NOTIFS_STORE).delete(n.id);
+          }
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+  } catch {
+    // Ignore IDB errors
+  }
+
+  await savePersistedPrototypeAuth(null);
+  await saveActiveDraftSessionId(null);
+  return remainingSessions;
+}
+
+function readLocalNotifsSync(): PrototypeNotification[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(LS_NOTIFS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter(
+          (n): n is PrototypeNotification =>
+            Boolean(n) && typeof n === 'object' && typeof (n as PrototypeNotification).id === 'string'
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalNotifsMirror(items: PrototypeNotification[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LS_NOTIFS_KEY, JSON.stringify(items.slice(0, 80)));
+  } catch {
+    // Ignore quota issue
+  }
+}
+
+export async function loadPrototypeNotifications(): Promise<PrototypeNotification[]> {
+  const lsNotifs = readLocalNotifsSync();
+  try {
+    const db = await openOfflineDb();
+    if (!db) return lsNotifs;
+    const idbItems = await new Promise<PrototypeNotification[]>((resolve, reject) => {
+      const tx = db.transaction(NOTIFS_STORE, 'readonly');
+      const req = tx.objectStore(NOTIFS_STORE).getAll();
+      req.onsuccess = () => resolve((req.result as PrototypeNotification[]) ?? []);
+      req.onerror = () => reject(req.error);
+    });
+    const byId = new Map<string, PrototypeNotification>();
+    for (const n of lsNotifs) byId.set(n.id, n);
+    for (const n of idbItems) byId.set(n.id, n);
+    return Array.from(byId.values()).sort((a, b) => b.created_at.localeCompare(a.created_at));
+  } catch {
+    return lsNotifs.sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }
+}
+
+export async function addPrototypeNotification(
+  notif: PrototypeNotification
+): Promise<PrototypeNotification[]> {
+  const existing = await loadPrototypeNotifications();
+  const next = [notif, ...existing.filter((n) => n.id !== notif.id)].slice(0, 80);
+  writeLocalNotifsMirror(next);
+  try {
+    const db = await openOfflineDb();
+    if (db) {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(NOTIFS_STORE, 'readwrite');
+        tx.objectStore(NOTIFS_STORE).put(notif);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+  } catch {
+    // Fallback remains in localStorage
+  }
+  return next;
+}
+
+export async function markAllNotificationsRead(
+  role: PrototypeUserRole,
+  email?: string,
+  hikerId?: string
+): Promise<PrototypeNotification[]> {
+  const existing = await loadPrototypeNotifications();
+  const emailLower = email?.toLowerCase();
+  const updated = existing.map((n) => {
+    const matchesRole = n.recipient_role === role;
+    const matchesTarget =
+      (!n.recipient_email && !n.recipient_hiker_id) ||
+      (emailLower && n.recipient_email?.toLowerCase() === emailLower) ||
+      (hikerId && n.recipient_hiker_id === hikerId);
+    return matchesRole && matchesTarget ? { ...n, read: true } : n;
+  });
+  writeLocalNotifsMirror(updated);
+  try {
+    const db = await openOfflineDb();
+    if (db) {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(NOTIFS_STORE, 'readwrite');
+        const store = tx.objectStore(NOTIFS_STORE);
+        for (const item of updated) {
+          store.put(item);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+  } catch {
+    // Ignore IDB errors
+  }
+  return updated;
 }

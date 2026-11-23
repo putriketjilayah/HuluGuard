@@ -4,20 +4,25 @@ import { OfficerWorkspace } from './components/OfficerWorkspace';
 import { PrototypeLoginScreen } from './components/PrototypeLoginScreen';
 import {
   fetchPrototypeSessionsFromServer,
-  loginPrototypeAccount,
   savePrototypeSessionOnServer,
 } from './services/geminiVisionService';
 import {
+  addPrototypeNotification,
+  clearCompletedSessionPhotos,
+  deleteLocalPrototypeAccount,
   loadPersistedPrototypeAuth,
   loadPersistedPrototypeSessions,
+  loadPrototypeNotifications,
+  markAllNotificationsRead,
   readSyncPrototypeAuthFallback,
   savePersistedPrototypeAuth,
   savePersistedPrototypeSession,
+  updateLocalPrototypeProfile,
 } from './storage/prototypeOfflineStore';
 import type {
   GroupVerificationSession,
   PrototypeAuthSession,
-  PrototypeUserRole,
+  PrototypeNotification,
 } from './types/prototype';
 import { SAMPLE_PROTOTYPE_SESSIONS } from './utils/prototypeDomain';
 
@@ -35,7 +40,9 @@ function mergeSessionLists(
       byId.set(s.id, {
         ...s,
         checkin_photo_url: prev.checkin_photo_url,
+        checkin_photo_urls: s.checkin_photo_urls ?? prev.checkin_photo_urls,
         descent_photo_url: s.descent_photo_url ?? prev.descent_photo_url,
+        descent_photo_urls: s.descent_photo_urls ?? prev.descent_photo_urls,
       });
     } else {
       byId.set(s.id, s);
@@ -52,6 +59,7 @@ export default function App() {
     readSyncPrototypeAuthFallback()
   );
   const [liveSessions, setLiveSessions] = useState<GroupVerificationSession[]>([]);
+  const [notifications, setNotifications] = useState<PrototypeNotification[]>([]);
   const liveSessionsRef = useRef<GroupVerificationSession[]>([]);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -61,19 +69,23 @@ export default function App() {
     liveSessionsRef.current = liveSessions;
   }, [liveSessions]);
 
-  // Hydrate persistent Auth + Offline IndexedDB/localStorage sessions + Server sessions
+  // Hydrate persistent Auth + Offline sessions + Notifications + Server sessions
   useEffect(() => {
     let active = true;
 
     void (async () => {
-      const [persistedAuth, offlineSessions] = await Promise.all([
+      const [persistedAuth, offlineSessions, persistedNotifs] = await Promise.all([
         loadPersistedPrototypeAuth(),
         loadPersistedPrototypeSessions(),
+        loadPrototypeNotifications(),
       ]);
 
       if (!active) return;
       if (persistedAuth) {
         setAuthSession((prev) => prev ?? persistedAuth);
+      }
+      if (persistedNotifs.length > 0) {
+        setNotifications(persistedNotifs);
       }
       if (offlineSessions.length > 0) {
         setLiveSessions((prev) => {
@@ -129,7 +141,7 @@ export default function App() {
     };
   }, []);
 
-  const allSessions = useMemo(
+  const allOfficerSessions = useMemo(
     () => mergeSessionLists(liveSessions, SAMPLE_PROTOTYPE_SESSIONS),
     [liveSessions]
   );
@@ -142,14 +154,6 @@ export default function App() {
   const handleLogout = useCallback(() => {
     setAuthSession(null);
     void savePersistedPrototypeAuth(null);
-  }, []);
-
-  const handleSwitchDemoRole = useCallback(async (targetRole: PrototypeUserRole) => {
-    const res = await loginPrototypeAccount({ role: targetRole, isDemo: true });
-    if (res.ok) {
-      setAuthSession(res.session);
-      await savePersistedPrototypeAuth(res.session);
-    }
   }, []);
 
   const handleUpsertSession = useCallback(async (session: GroupVerificationSession) => {
@@ -181,6 +185,58 @@ export default function App() {
     }
   }, []);
 
+  const handleAddNotification = useCallback(async (notif: PrototypeNotification) => {
+    const next = await addPrototypeNotification(notif);
+    setNotifications(next);
+  }, []);
+
+  const handleMarkAllNotificationsRead = useCallback(async () => {
+    if (!authSession) return;
+    const next = await markAllNotificationsRead(
+      authSession.role,
+      authSession.email,
+      authSession.hiker_id
+    );
+    setNotifications(next);
+  }, [authSession]);
+
+  const handleUpdateProfile = useCallback(
+    async (updates: {
+      display_name?: string;
+      phone?: string;
+      city?: string;
+      emergency_contact?: string;
+      post_name?: string;
+      notify_discrepancy?: boolean;
+    }) => {
+      if (!authSession) return;
+      const updated = await updateLocalPrototypeProfile(authSession, updates);
+      setAuthSession(updated);
+    },
+    [authSession]
+  );
+
+  const handleClearCompletedPhotos = useCallback(async (): Promise<number> => {
+    if (!authSession) return 0;
+    const { clearedCount, updatedSessions } = await clearCompletedSessionPhotos(
+      authSession.email,
+      authSession.hiker_id
+    );
+    liveSessionsRef.current = updatedSessions;
+    setLiveSessions(updatedSessions);
+    return clearedCount;
+  }, [authSession]);
+
+  const handleDeleteAccount = useCallback(async () => {
+    if (!authSession) return;
+    const remainingSessions = await deleteLocalPrototypeAccount(authSession);
+    liveSessionsRef.current = remainingSessions;
+    setLiveSessions(remainingSessions);
+    const notifs = await loadPrototypeNotifications();
+    setNotifications(notifs);
+    setAuthSession(null);
+  }, [authSession]);
+
   if (!authSession) {
     return <PrototypeLoginScreen onLoginSuccess={handleLoginSuccess} />;
   }
@@ -189,9 +245,12 @@ export default function App() {
     return (
       <OfficerWorkspace
         authSession={authSession}
-        allSessions={allSessions}
+        allSessions={allOfficerSessions}
+        notifications={notifications}
         onUpsertSession={handleUpsertSession}
-        onSwitchToHikerPortal={() => void handleSwitchDemoRole('PENDAKI')}
+        onAddNotification={handleAddNotification}
+        onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
+        onUpdateProfile={handleUpdateProfile}
         onLogout={handleLogout}
       />
     );
@@ -201,10 +260,14 @@ export default function App() {
     <HikerWorkspace
       authSession={authSession}
       savedLiveSessions={liveSessions}
-      allSessions={allSessions}
       isOnline={isOnline}
+      notifications={notifications}
+      onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
       onUpsertSession={handleUpsertSession}
-      onSwitchToOfficerPortal={() => void handleSwitchDemoRole('PETUGAS')}
+      onAddNotification={handleAddNotification}
+      onUpdateProfile={handleUpdateProfile}
+      onClearCompletedPhotos={handleClearCompletedPhotos}
+      onDeleteAccount={handleDeleteAccount}
       onLogout={handleLogout}
     />
   );

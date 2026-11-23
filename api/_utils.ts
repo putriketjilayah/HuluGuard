@@ -75,6 +75,39 @@ export function parseInlineImageDataUrl(
   return { ok: true, mimeType, data: base64Data };
 }
 
+export function parseInlineImageDataUrlList(
+  singleRaw: unknown,
+  arrayRaw: unknown,
+  maxCount = 6
+):
+  | { ok: true; images: Array<{ mimeType: string; data: string }> }
+  | { ok: false; message: string } {
+  const candidates: unknown[] = [];
+  if (Array.isArray(arrayRaw)) {
+    for (const item of arrayRaw) {
+      if (typeof item === 'string' && item.trim()) {
+        candidates.push(item);
+      }
+    }
+  }
+  if (candidates.length === 0 && typeof singleRaw === 'string' && singleRaw.trim()) {
+    candidates.push(singleRaw);
+  }
+  if (candidates.length === 0) {
+    return { ok: false, message: 'Minimal satu foto wajib disertakan.' };
+  }
+
+  const images: Array<{ mimeType: string; data: string }> = [];
+  for (const raw of candidates.slice(0, maxCount)) {
+    const parsed = parseInlineImageDataUrl(raw);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    images.push({ mimeType: parsed.mimeType, data: parsed.data });
+  }
+  return { ok: true, images };
+}
+
 export function getConfiguredGeminiClient():
   | { ok: true; ai: GoogleGenAI }
   | { ok: false; status: number; message: string } {
@@ -130,9 +163,10 @@ export async function generateGeminiVisionWithRetry(
         model: step.model,
         contents: params.contents,
         config: {
+          seed: 42,
           ...(step.useLowThinking
             ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-            : {}),
+            : { temperature: 0.1 }),
           responseMimeType: 'application/json',
           responseSchema: params.responseSchema,
         },
@@ -191,11 +225,12 @@ export function normalizeWasteCategoryServer(raw: string): WasteCategoryId {
     clean.includes('wrapper') ||
     clean.includes('bungkus') ||
     clean.includes('sachet') ||
-    clean.includes('makanan')
+    clean.includes('makanan') ||
+    clean.includes('kemasan')
   ) {
     return 'food_wrapper';
   }
-  if (clean === 'metal_can' || clean.includes('can') || clean.includes('kaleng')) {
+  if (clean === 'metal_can' || clean.includes('can') || clean.includes('kaleng') || clean.includes('logam')) {
     return 'metal_can';
   }
   return 'other_waste';

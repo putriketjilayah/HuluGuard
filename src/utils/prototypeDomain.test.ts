@@ -2,17 +2,20 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   aggregateManagerDashboardStats,
+  buildDiscrepancyHighlights,
   mapDecisionToFinalStatus,
   normalizeCategoryId,
   recomputeComparisonRows,
   SAMPLE_PROTOTYPE_SESSIONS,
 } from './prototypeDomain.ts';
 import type { ExpectedWasteEntry } from '../types/prototype.ts';
+import { MOUNTAIN_REGISTRY } from '../constants/mountains.ts';
 
 import {
   buildCheckinQrPayload,
   buildDescentQrPayload,
   generateHikerUniqueId,
+  generateUniqueTripCode,
   parseHikerQrOrLookupInput,
 } from './prototypeQr.ts';
 import {
@@ -28,6 +31,7 @@ test('normalizeCategoryId maps raw category strings strictly to the 4 mandatory 
   assert.equal(normalizeCategoryId('metal_can'), 'metal_can');
   assert.equal(normalizeCategoryId('Kaleng Sarden'), 'metal_can');
   assert.equal(normalizeCategoryId('tisu basah / baterai'), 'other_waste');
+  assert.equal(normalizeCategoryId('styrofoam kotak makan sekali pakai'), 'other_waste');
 });
 
 test('recomputeComparisonRows detects Match, Review, and Plus-One accurately when expected items change', () => {
@@ -100,9 +104,14 @@ test('aggregateManagerDashboardStats computes totals and waste composition perce
   assert.equal(mapDecisionToFinalStatus('Verifikasi Reward Plus-One'), 'Plus-One');
 });
 
-test('buildCheckinQrPayload & buildDescentQrPayload encode individual hiker ID and round-trip parse cleanly', () => {
+test('buildCheckinQrPayload & buildDescentQrPayload encode individual hiker ID, unique trip code, and round-trip parse cleanly', () => {
   const hikerId = generateHikerUniqueId();
   assert.match(hikerId, /^HGR-[A-Z0-9]{6}$/);
+
+  const naikCode = generateUniqueTripCode('HG-NAIK', 'session-1');
+  const turunCode = generateUniqueTripCode('HG-TURUN', 'session-1');
+  assert.match(naikCode, /^HG-NAIK-[2-9A-HJ-NP-Z]{4}$/);
+  assert.match(turunCode, /^HG-TURUN-[2-9A-HJ-NP-Z]{4}$/);
 
   const checkinQr = buildCheckinQrPayload({
     sessionId: 'live-test-01',
@@ -110,6 +119,7 @@ test('buildCheckinQrPayload & buildDescentQrPayload encode individual hiker ID a
     hikerName: 'Raka Pratama',
     mountainName: 'Gunung Gede Pangrango',
     trailName: 'Cibodas',
+    checkinCode: naikCode,
     expectedWasteList: [
       {
         id: 'i1',
@@ -122,12 +132,14 @@ test('buildCheckinQrPayload & buildDescentQrPayload encode individual hiker ID a
     ],
   });
   assert.match(checkinQr.digest, /^HG-[A-F0-9]{4}-[A-F0-9]{4}$/);
+  assert.equal(checkinQr.uniqueCode, naikCode);
 
   const parsedCheckin = parseHikerQrOrLookupInput(checkinQr.payloadJson);
   assert.equal(parsedCheckin.ok, true);
   if (parsedCheckin.ok && parsedCheckin.kind === 'CHECKIN') {
     assert.equal(parsedCheckin.payload.hiker_id, hikerId);
     assert.equal(parsedCheckin.payload.total_expected, 2);
+    assert.equal(parsedCheckin.payload.checkin_code, naikCode);
   } else {
     assert.fail('Expected parsed Check-in QR payload');
   }
@@ -138,6 +150,7 @@ test('buildCheckinQrPayload & buildDescentQrPayload encode individual hiker ID a
     hikerName: 'Raka Pratama',
     mountainName: 'Gunung Gede Pangrango',
     trailName: 'Cibodas',
+    descentCode: turunCode,
     recommendedStatus: 'Match',
     comparisonRows: [
       {
@@ -151,12 +164,14 @@ test('buildCheckinQrPayload & buildDescentQrPayload encode individual hiker ID a
     ],
     extraCount: 0,
   });
+  assert.equal(descentQr.uniqueCode, turunCode);
 
   const parsedDescent = parseHikerQrOrLookupInput(descentQr.payloadJson);
   assert.equal(parsedDescent.ok, true);
   if (parsedDescent.ok && parsedDescent.kind === 'DESCENT') {
     assert.equal(parsedDescent.payload.recommended_status, 'Match');
     assert.equal(parsedDescent.payload.hiker_id, hikerId);
+    assert.equal(parsedDescent.payload.descent_code, turunCode);
   } else {
     assert.fail('Expected parsed Descent QR payload');
   }
@@ -165,6 +180,50 @@ test('buildCheckinQrPayload & buildDescentQrPayload encode individual hiker ID a
   assert.equal(lookup.ok, true);
   if (lookup.ok && lookup.kind === 'LOOKUP_ID') {
     assert.equal(lookup.identifier, hikerId);
+  }
+
+  const naikLookup = parseHikerQrOrLookupInput(naikCode);
+  assert.equal(naikLookup.ok, true);
+  if (naikLookup.ok && naikLookup.kind === 'LOOKUP_ID') {
+    assert.equal(naikLookup.identifier, naikCode);
+  }
+});
+
+test('buildDiscrepancyHighlights summarizes Match, shortfall Review, and Plus-One cleanly', () => {
+  const matchInfo = buildDiscrepancyHighlights({
+    recommendedStatus: 'Match',
+    comparisonRows: [
+      { category: 'plastic_bottle', expected_qty: 2, descent_detected_qty: 2, difference: 0, confidence: 0.95, condition_notes: '' },
+    ],
+  });
+  assert.equal(matchInfo.hasShortfall, false);
+  assert.ok(matchInfo.headline.includes('Match'));
+
+  const reviewInfo = buildDiscrepancyHighlights({
+    recommendedStatus: 'Review',
+    comparisonRows: [
+      { category: 'plastic_bottle', expected_qty: 3, descent_detected_qty: 1, difference: -2, confidence: 0.9, condition_notes: '' },
+    ],
+  });
+  assert.equal(reviewInfo.hasShortfall, true);
+  assert.ok(reviewInfo.headline.includes('Selisih:'));
+  assert.ok(reviewInfo.chips.some((chip) => chip.includes('-2') && chip.includes('Botol')));
+
+  const plusOneInfo = buildDiscrepancyHighlights({
+    recommendedStatus: 'Plus-One',
+    comparisonRows: [
+      { category: 'food_wrapper', expected_qty: 2, descent_detected_qty: 4, difference: 2, confidence: 0.9, condition_notes: '' },
+    ],
+  });
+  assert.equal(plusOneInfo.hasShortfall, false);
+  assert.ok(plusOneInfo.headline.includes('+2'));
+});
+
+test('MOUNTAIN_REGISTRY includes newly added Indonesian mountains', () => {
+  assert.ok(MOUNTAIN_REGISTRY.length >= 50);
+  const names = new Set(MOUNTAIN_REGISTRY.map((m) => m.mountain_name));
+  for (const required of ['Gunung Andong', 'Gunung Ungaran', 'Gunung Bromo', 'Gunung Penanggungan']) {
+    assert.ok(names.has(required), `Missing mountain: ${required}`);
   }
 });
 

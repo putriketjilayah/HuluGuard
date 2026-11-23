@@ -6,12 +6,12 @@ import {
   Award,
   Bell,
   Camera,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
   Footprints,
-  HardDriveDownload,
   History,
   Image as ImageIcon,
   Layers,
@@ -25,13 +25,13 @@ import {
   Plus,
   QrCode,
   RefreshCw,
+  Settings,
   Shield,
-  ShieldCheck,
-  Sparkles,
   Trash2,
   User,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { MOUNTAIN_REGISTRY } from '../constants/mountains';
 import {
@@ -46,13 +46,16 @@ import type {
   GroupVerificationSession,
   HikerBottomTab,
   PrototypeAuthSession,
+  PrototypeNotification,
   VerificationStatus,
   WasteCategoryId,
 } from '../types/prototype';
 import { compressImageFile } from '../utils/imageCapture';
 import {
+  SAMPLE_PROTOTYPE_SESSIONS,
   WASTE_CATEGORIES,
   WASTE_CATEGORY_META,
+  buildDiscrepancyHighlights,
   sumExpectedByCategory,
 } from '../utils/prototypeDomain';
 import {
@@ -66,15 +69,25 @@ import { PrototypeQrCard } from './PrototypeQrCard';
 interface HikerWorkspaceProps {
   authSession: PrototypeAuthSession;
   savedLiveSessions: GroupVerificationSession[];
-  allSessions: GroupVerificationSession[];
   isOnline: boolean;
+  notifications: PrototypeNotification[];
+  onMarkAllNotificationsRead: () => Promise<void>;
   onUpsertSession: (session: GroupVerificationSession) => Promise<void>;
-  onSwitchToOfficerPortal: () => void;
+  onAddNotification: (notif: PrototypeNotification) => Promise<void>;
+  onUpdateProfile: (updates: {
+    display_name?: string;
+    phone?: string;
+    city?: string;
+    emergency_contact?: string;
+  }) => Promise<void>;
+  onClearCompletedPhotos: () => Promise<number>;
+  onDeleteAccount: () => Promise<void>;
   onLogout: () => void;
 }
 
 type DocumentationStep = 1 | 2 | 3;
 
+const MANUAL_OPTION = '__MANUAL__';
 const DEFAULT_MOUNTAIN_ID = MOUNTAIN_REGISTRY[0]?.id ?? 'b8a1d7c0-1111-4000-8000-000000000001';
 
 function createSessionId(): string {
@@ -96,7 +109,10 @@ function formatDateTimeId(iso: string): string {
   }).format(date);
 }
 
-function getStageLabel(stage: ExpeditionLifecycleStage | undefined, finalStatus: VerificationStatus): {
+function getStageLabel(
+  stage: ExpeditionLifecycleStage | undefined,
+  finalStatus: VerificationStatus
+): {
   text: string;
   tone: string;
 } {
@@ -104,7 +120,7 @@ function getStageLabel(stage: ExpeditionLifecycleStage | undefined, finalStatus:
     return { text: 'Aktif Mendaki (Terverifikasi Petugas)', tone: 'bg-[#C8E3A6] text-[#1B3B2B]' };
   }
   if (stage === 'QR_CHECKIN_ISSUED') {
-    return { text: 'Menunggu Scan Petugas', tone: 'bg-[#E8F0E4] text-[#1B3B2B]' };
+    return { text: 'QR Check-in Siap', tone: 'bg-[#E8F0E4] text-[#1B3B2B]' };
   }
   if (stage === 'DESCENT_ANALYZED') {
     return {
@@ -129,35 +145,62 @@ function getStageLabel(stage: ExpeditionLifecycleStage | undefined, finalStatus:
   return { text: 'Tersimpan', tone: 'bg-[#E8F0E4] text-[#1B3B2B]' };
 }
 
+function getSessionCheckinPhotos(session: GroupVerificationSession): string[] {
+  if (session.checkin_photo_urls && session.checkin_photo_urls.length > 0) {
+    return session.checkin_photo_urls;
+  }
+  return session.checkin_photo_url ? [session.checkin_photo_url] : [];
+}
+
+function getSessionDescentPhotos(session: GroupVerificationSession): string[] {
+  if (session.descent_photo_urls && session.descent_photo_urls.length > 0) {
+    return session.descent_photo_urls;
+  }
+  return session.descent_photo_url ? [session.descent_photo_url] : [];
+}
+
 export function HikerWorkspace({
   authSession,
   savedLiveSessions,
-  allSessions,
   isOnline,
+  notifications,
+  onMarkAllNotificationsRead,
   onUpsertSession,
-  onSwitchToOfficerPortal,
+  onAddNotification,
+  onUpdateProfile,
+  onClearCompletedPhotos,
+  onDeleteAccount,
   onLogout,
 }: HikerWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<HikerBottomTab>('dashboard');
   const [inDocumentationFlow, setInDocumentationFlow] = useState(false);
   const [docStep, setDocStep] = useState<DocumentationStep>(1);
 
-  // Camera modal state ('checkin' or 'descent:<sessionId>')
+  // Notification drawer state
+  const [showNotificationsDrawer, setShowNotificationsDrawer] = useState(false);
+
+  // Camera modal state
   const [cameraContext, setCameraContext] = useState<
     null | { mode: 'checkin' } | { mode: 'descent'; sessionId: string }
   >(null);
 
-  // Documentation Check-in Wizard state
+  // Documentation Check-in Wizard state (multi-photo + manual mountain/trail)
   const [draftSessionId, setDraftSessionId] = useState<string>(() => createSessionId());
   const [mountainId, setMountainId] = useState(DEFAULT_MOUNTAIN_ID);
+  const [manualMountainName, setManualMountainName] = useState('');
   const selectedMountain = useMemo(
-    () => MOUNTAIN_REGISTRY.find((m) => m.id === mountainId) ?? MOUNTAIN_REGISTRY[0],
+    () =>
+      mountainId === MANUAL_OPTION
+        ? undefined
+        : MOUNTAIN_REGISTRY.find((m) => m.id === mountainId) ?? MOUNTAIN_REGISTRY[0],
     [mountainId]
   );
   const [trailName, setTrailName] = useState(
     selectedMountain?.trails[0]?.trail_name ?? 'Cibodas'
   );
-  const [checkinPhotoUrl, setCheckinPhotoUrl] = useState<string | null>(null);
+  const [manualTrailName, setManualTrailName] = useState('');
+
+  const [checkinPhotoUrls, setCheckinPhotoUrls] = useState<string[]>([]);
   const [checkinPhotoInfo, setCheckinPhotoInfo] = useState<string | null>(null);
   const [isAnalyzingCheckin, setIsAnalyzingCheckin] = useState(false);
   const [checkinError, setCheckinError] = useState<string | null>(null);
@@ -173,15 +216,27 @@ export function HikerWorkspace({
   const [newItemCategory, setNewItemCategory] = useState<WasteCategoryId>('food_wrapper');
   const [newItemQty, setNewItemQty] = useState(1);
 
-  // Riwayat Detail & Descent Upload state
+  // Riwayat Detail & Multi-Photo Descent Upload state
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
+  const [stagedDescentBySession, setStagedDescentBySession] = useState<Record<string, string[]>>({});
   const [isAnalyzingDescentId, setIsAnalyzingDescentId] = useState<string | null>(null);
   const [descentError, setDescentError] = useState<string | null>(null);
   const [lastDescentAttempt, setLastDescentAttempt] = useState<{
     sessionId: string;
-    photoDataUrl: string;
+    photoDataUrls: string[];
   } | null>(null);
   const [toastNotice, setToastNotice] = useState<string | null>(null);
+
+  // Pengaturan Tab State
+  const [editDisplayName, setEditDisplayName] = useState(authSession.display_name);
+  const [editPhone, setEditPhone] = useState(authSession.phone ?? '');
+  const [editCity, setEditCity] = useState(authSession.city ?? '');
+  const [editEmergencyContact, setEditEmergencyContact] = useState(
+    authSession.emergency_contact ?? ''
+  );
+  const [settingsSavedMsg, setSettingsSavedMsg] = useState<string | null>(null);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
 
   const checkinGalleryInputRef = useRef<HTMLInputElement | null>(null);
   const descentGalleryInputRef = useRef<HTMLInputElement | null>(null);
@@ -189,19 +244,49 @@ export function HikerWorkspace({
 
   const hikerUniqueId = authSession.hiker_id ?? generateHikerUniqueId();
 
-  // Compute Dashboard metrics cleanly combining historical baseline + live persisted hikes
+  // Strictly scope live hikes to this hiker account
   const hikerLiveSessions = useMemo(
     () =>
       savedLiveSessions.filter(
         (s) =>
-          !s.hiker_email ||
-          s.hiker_email.toLowerCase() === authSession.email.toLowerCase() ||
+          (s.hiker_email && s.hiker_email.toLowerCase() === authSession.email.toLowerCase()) ||
           s.hiker_id === hikerUniqueId
       ),
     [savedLiveSessions, authSession.email, hikerUniqueId]
   );
 
-  const totalHikesCount = 12 + hikerLiveSessions.length;
+  // Demo account keeps showcase sample items in Riwayat; newly signed-up accounts stay 100% clean
+  const visibleHistorySessions = useMemo(
+    () =>
+      authSession.is_demo
+        ? [...hikerLiveSessions, ...SAMPLE_PROTOTYPE_SESSIONS]
+        : hikerLiveSessions,
+    [authSession.is_demo, hikerLiveSessions]
+  );
+
+  // Hiker notifications filtered to this account
+  const hikerNotifications = useMemo(
+    () =>
+      notifications.filter(
+        (n) =>
+          n.recipient_role === 'PENDAKI' &&
+          ((!n.recipient_email && !n.recipient_hiker_id) ||
+            n.recipient_email?.toLowerCase() === authSession.email.toLowerCase() ||
+            n.recipient_hiker_id === hikerUniqueId)
+      ),
+    [notifications, authSession.email, hikerUniqueId]
+  );
+
+  const unreadNotifCount = useMemo(
+    () => hikerNotifications.filter((n) => !n.read).length,
+    [hikerNotifications]
+  );
+
+  // Clean metrics: non-demo accounts start cleanly at 0 Pendakian, 0,0 kg
+  const totalHikesCount = authSession.is_demo
+    ? 12 + hikerLiveSessions.length
+    : hikerLiveSessions.length;
+
   const liveWasteKg = useMemo(() => {
     const itemCount = hikerLiveSessions.reduce(
       (sum, s) =>
@@ -209,29 +294,80 @@ export function HikerWorkspace({
         s.expected_waste_list.reduce((acc, item) => acc + Math.max(0, item.quantity), 0),
       0
     );
-    return 8.4 + itemCount * 0.12;
-  }, [hikerLiveSessions]);
+    return authSession.is_demo ? 8.4 + itemCount * 0.12 : itemCount * 0.12;
+  }, [authSession.is_demo, hikerLiveSessions]);
 
-  const monthlyActivity = useMemo(
-    () => [
-      { label: 'Jun', count: 1, active: false },
-      { label: 'Jul', count: 2, active: false },
-      { label: 'Agu', count: 1, active: false },
-      { label: 'Sep', count: 3, active: false },
-      { label: 'Okt', count: 2, active: false },
-      { label: 'Nov', count: 3 + hikerLiveSessions.length, active: true },
-    ],
-    [hikerLiveSessions.length]
-  );
+  const monthlyActivity = useMemo(() => {
+    if (authSession.is_demo) {
+      return [
+        { label: 'Jun', count: 1, active: false },
+        { label: 'Jul', count: 2, active: false },
+        { label: 'Agu', count: 1, active: false },
+        { label: 'Sep', count: 3, active: false },
+        { label: 'Okt', count: 2, active: false },
+        { label: 'Nov', count: 3 + hikerLiveSessions.length, active: true },
+      ];
+    }
+    const baseMonths = [
+      { label: 'Jun', monthIndex: 5 },
+      { label: 'Jul', monthIndex: 6 },
+      { label: 'Agu', monthIndex: 7 },
+      { label: 'Sep', monthIndex: 8 },
+      { label: 'Okt', monthIndex: 9 },
+      { label: 'Nov', monthIndex: 10 },
+    ];
+    return baseMonths.map((m, idx) => {
+      const count = hikerLiveSessions.filter((s) => {
+        const d = new Date(s.created_at);
+        return !Number.isNaN(d.getTime()) && d.getMonth() === m.monthIndex;
+      }).length;
+      return {
+        label: m.label,
+        count,
+        active: idx === baseMonths.length - 1,
+      };
+    });
+  }, [authSession.is_demo, hikerLiveSessions]);
 
   const maxActivity = useMemo(
     () => Math.max(3, ...monthlyActivity.map((m) => m.count)),
     [monthlyActivity]
   );
 
+  const earnedBadges = useMemo(() => {
+    const hasFirstHike = totalHikesCount >= 1;
+    const has5Kg = liveWasteKg >= 5;
+    const has10Hikes = totalHikesCount >= 10;
+    return [
+      {
+        title: 'Langkah awal',
+        desc: 'Pendakian pertama',
+        earned: hasFirstHike,
+        icon: Footprints,
+        bgClass: 'bg-[#F0F4ED]',
+      },
+      {
+        title: 'Sahabat alam',
+        desc: '5 kg terkumpul',
+        earned: has5Kg,
+        icon: Leaf,
+        bgClass: 'bg-[#E8F0E4]',
+      },
+      {
+        title: 'Penjaga jalur',
+        desc: '10 pendakian',
+        earned: has10Hikes,
+        icon: Shield,
+        bgClass: 'bg-[#F0F4ED]',
+      },
+    ];
+  }, [totalHikesCount, liveWasteKg]);
+
+  const earnedBadgeCount = earnedBadges.filter((b) => b.earned).length;
+
   const selectedHistorySession = useMemo(
-    () => allSessions.find((s) => s.id === selectedHistoryId) ?? null,
-    [allSessions, selectedHistoryId]
+    () => visibleHistorySessions.find((s) => s.id === selectedHistoryId) ?? null,
+    [visibleHistorySessions, selectedHistoryId]
   );
 
   const activeInProgressHike = useMemo(
@@ -245,9 +381,19 @@ export function HikerWorkspace({
     [hikerLiveSessions]
   );
 
+  const resolvedMountainName =
+    mountainId === MANUAL_OPTION
+      ? manualMountainName.trim() || 'Gunung Lainnya'
+      : selectedMountain?.mountain_name ?? 'Gunung Gede Pangrango';
+
+  const resolvedTrailName =
+    mountainId === MANUAL_OPTION || trailName === MANUAL_OPTION
+      ? manualTrailName.trim() || 'Jalur Umum'
+      : trailName || 'Jalur Utama';
+
   const startNewDocumentation = () => {
     setDraftSessionId(createSessionId());
-    setCheckinPhotoUrl(null);
+    setCheckinPhotoUrls([]);
     setCheckinPhotoInfo(null);
     setCheckinError(null);
     setCheckinAnalysis(null);
@@ -260,23 +406,35 @@ export function HikerWorkspace({
 
   const handleMountainChange = (nextId: string) => {
     setMountainId(nextId);
+    if (nextId === MANUAL_OPTION) {
+      setTrailName(MANUAL_OPTION);
+      return;
+    }
     const found = MOUNTAIN_REGISTRY.find((m) => m.id === nextId);
     if (found && found.trails.length > 0) {
       setTrailName(found.trails[0].trail_name);
+    } else {
+      setTrailName(MANUAL_OPTION);
     }
   };
 
-  const processCheckinImage = async (dataUrl: string, infoLabel: string) => {
-    setCheckinPhotoUrl(dataUrl);
+  const handleAddCheckinPhotos = (newUrls: string[], infoLabel: string) => {
+    setCheckinPhotoUrls((prev) => [...prev, ...newUrls].slice(0, 6));
     setCheckinPhotoInfo(infoLabel);
+    setCheckinError(null);
+  };
+
+  const processCheckinImages = async (urlsToAnalyze: string[]) => {
+    if (urlsToAnalyze.length === 0) return;
     setDocStep(2);
     setIsAnalyzingCheckin(true);
     setCheckinError(null);
 
     const result = await analyzeCheckinPhotoWithGemini({
-      imageDataUrl: dataUrl,
+      imageDataUrls: urlsToAnalyze,
+      imageDataUrl: urlsToAnalyze[0],
       groupName: `${authSession.display_name} (${hikerUniqueId})`,
-      mountainName: selectedMountain?.mountain_name,
+      mountainName: resolvedMountainName,
     });
 
     setIsAnalyzingCheckin(false);
@@ -293,13 +451,12 @@ export function HikerWorkspace({
 
   const handleSaveCheckinAndIssueQr = async () => {
     const now = new Date().toISOString();
-    const mountainName = selectedMountain?.mountain_name ?? 'Gunung Gede Pangrango';
     const qr = buildCheckinQrPayload({
       sessionId: draftSessionId,
       hikerId: hikerUniqueId,
       hikerName: authSession.display_name,
-      mountainName,
-      trailName,
+      mountainName: resolvedMountainName,
+      trailName: resolvedTrailName,
       expectedWasteList,
       issuedAt: checkinAnalysis?.analyzed_at ?? now,
     });
@@ -310,12 +467,15 @@ export function HikerWorkspace({
       hiker_email: authSession.email,
       group_name: authSession.display_name,
       ranger_name: 'Menunggu Petugas Basecamp',
-      mountain_id: mountainId,
-      mountain_name: mountainName,
-      trail_name: trailName,
+      mountain_id: mountainId === MANUAL_OPTION ? `manual-${Date.now()}` : mountainId,
+      mountain_name: resolvedMountainName,
+      trail_name: resolvedTrailName,
       expedition_stage: 'QR_CHECKIN_ISSUED',
-      checkin_photo_url: checkinPhotoUrl,
+      checkin_code: qr.uniqueCode,
+      checkin_photo_url: checkinPhotoUrls[0] ?? null,
+      checkin_photo_urls: checkinPhotoUrls,
       descent_photo_url: null,
+      descent_photo_urls: [],
       checkin_analysis: checkinAnalysis,
       expected_waste_list: expectedWasteList,
       excluded_reusable_gear: excludedReusableGear,
@@ -340,20 +500,32 @@ export function HikerWorkspace({
     setDocStep(3);
   };
 
-  const processDescentImageForSession = async (
+  const stageDescentPhotos = (sessionId: string, newUrls: string[]) => {
+    setStagedDescentBySession((prev) => ({
+      ...prev,
+      [sessionId]: [...(prev[sessionId] ?? []), ...newUrls].slice(0, 6),
+    }));
+    setDescentError(null);
+  };
+
+  const processDescentImagesForSession = async (
     targetSession: GroupVerificationSession,
-    descentDataUrl: string
+    descentDataUrls: string[]
   ) => {
+    if (descentDataUrls.length === 0) return;
     setLastDescentAttempt({
       sessionId: targetSession.id,
-      photoDataUrl: descentDataUrl,
+      photoDataUrls: descentDataUrls,
     });
     setIsAnalyzingDescentId(targetSession.id);
     setDescentError(null);
 
+    const checkinPhotos = getSessionCheckinPhotos(targetSession);
     const result = await analyzeDescentPhotoWithGemini({
-      descentImageDataUrl: descentDataUrl,
-      checkinImageDataUrl: targetSession.checkin_photo_url,
+      descentImageDataUrls: descentDataUrls,
+      descentImageDataUrl: descentDataUrls[0],
+      checkinImageDataUrls: checkinPhotos,
+      checkinImageDataUrl: checkinPhotos[0] ?? null,
       expectedWasteList: targetSession.expected_waste_list,
       groupName: `${targetSession.group_name} (${targetSession.hiker_id ?? hikerUniqueId})`,
       mountainName: targetSession.mountain_name,
@@ -382,21 +554,61 @@ export function HikerWorkspace({
       issuedAt: result.analysis.analyzed_at,
     });
 
+    const nowIso = new Date().toISOString();
     const updatedRecord: GroupVerificationSession = {
       ...targetSession,
-      descent_photo_url: descentDataUrl,
+      descent_code: descentQr.uniqueCode,
+      descent_photo_url: descentDataUrls[0] ?? null,
+      descent_photo_urls: descentDataUrls,
       descent_analysis: result.analysis,
       descent_qr_payload: descentQr.payloadJson,
       descent_qr_digest: descentQr.digest,
       ai_recommended_status: result.analysis.recommended_status,
       final_status: result.analysis.recommended_status,
       expedition_stage: 'DESCENT_ANALYZED',
-      verified_at: new Date().toISOString(),
+      verified_at: nowIso,
     };
 
     await onUpsertSession(updatedRecord);
+    setStagedDescentBySession((prev) => {
+      const next = { ...prev };
+      delete next[targetSession.id];
+      return next;
+    });
+
+    const summary = buildDiscrepancyHighlights({
+      recommendedStatus: result.analysis.recommended_status,
+      comparisonRows: result.analysis.comparison_rows,
+      extraItems: result.analysis.extra_items_found,
+    });
+
+    if (summary.hasShortfall) {
+      await onAddNotification({
+        id: `notif-hiker-rev-${Date.now()}`,
+        recipient_role: 'PENDAKI',
+        recipient_email: authSession.email,
+        recipient_hiker_id: hikerUniqueId,
+        session_id: targetSession.id,
+        title: `Perlu Tinjauan Turun · ${targetSession.mountain_name}`,
+        message: `${summary.headline}. Tunjukkan kode ${descentQr.uniqueCode} ke Petugas Pos.`,
+        tone: 'warning',
+        read: false,
+        created_at: nowIso,
+      });
+      await onAddNotification({
+        id: `notif-ptg-rev-${Date.now()}`,
+        recipient_role: 'PETUGAS',
+        session_id: targetSession.id,
+        title: `Selisih Sampah Turun · ${targetSession.group_name}`,
+        message: `${summary.headline} di ${targetSession.mountain_name} (${descentQr.uniqueCode}).`,
+        tone: 'warning',
+        read: false,
+        created_at: nowIso,
+      });
+    }
+
     setToastNotice(
-      `Foto turun dicocokkan: Status ${result.analysis.recommended_status}. QR Code Turun siap dipindai Petugas.`
+      `Sampah turun dicocokkan: ${summary.headline}. Kode Turun ${descentQr.uniqueCode} siap dipindai Petugas.`
     );
   };
 
@@ -451,15 +663,18 @@ export function HikerWorkspace({
           ref={checkinGalleryInputRef}
           type="file"
           accept="image/*"
+          multiple
           className="hidden"
           onChange={async (e) => {
-            const file = e.target.files?.[0];
+            const files = Array.from(e.target.files ?? []).slice(0, 6);
             e.target.value = '';
-            if (!file) return;
-            const comp = await compressImageFile(file, 1024, 0.82);
-            await processCheckinImage(
-              comp.dataUrl,
-              `${comp.width}×${comp.height}px · ${(comp.sizeBytes / 1024).toFixed(0)} KB`
+            if (files.length === 0) return;
+            const compressed = await Promise.all(
+              files.map((f) => compressImageFile(f, 1024, 0.82))
+            );
+            handleAddCheckinPhotos(
+              compressed.map((c) => c.dataUrl),
+              `${compressed.length} foto ditambahkan`
             );
           }}
         />
@@ -467,11 +682,11 @@ export function HikerWorkspace({
         {cameraContext?.mode === 'checkin' && (
           <HikerCameraModal
             stageLabel="Sebelum mendaki"
-            subtitle="Sebelum mendaki"
+            subtitle="Ambil foto bawaanmu (bisa tambah beberapa sudut)"
             onClose={() => setCameraContext(null)}
             onCaptureDataUrl={(dataUrl, info) => {
               setCameraContext(null);
-              void processCheckinImage(dataUrl, info);
+              handleAddCheckinPhotos([dataUrl], info);
             }}
           />
         )}
@@ -514,7 +729,9 @@ export function HikerWorkspace({
                 <button
                   key={stepNum}
                   type="button"
-                  disabled={stepNum > 1 && !checkinPhotoUrl && expectedWasteList.length === 0}
+                  disabled={
+                    stepNum > 1 && checkinPhotoUrls.length === 0 && expectedWasteList.length === 0
+                  }
                   onClick={() => setDocStep(stepNum)}
                   className={`min-h-[34px] rounded-full px-2.5 py-1.5 text-[11px] font-bold transition ${
                     isCurrent
@@ -530,7 +747,7 @@ export function HikerWorkspace({
             })}
           </div>
 
-          {/* STEP 1: FOTO BARANG (EXACT SCREEN 3 LAYOUT) */}
+          {/* STEP 1: FOTO BARANG (MULTI-FOTO + GUNUNG/JALUR MANUAL) */}
           {docStep === 1 && (
             <div className="mt-5 flex flex-1 flex-col justify-between space-y-4">
               <div className="space-y-4">
@@ -539,57 +756,127 @@ export function HikerWorkspace({
                     Catat bawaanmu dulu.
                   </h2>
                   <p className="mt-1 text-xs leading-relaxed text-[#5C6F63]">
-                    Foto barang sebelum mendaki untuk membantu mencatat sampah yang perlu dibawa turun.
+                    Foto barang sebelum mendaki (bisa lebih dari satu foto) untuk mencatat kemasan yang wajib dibawa turun.
                   </p>
                 </div>
 
-                {/* Compact Mountain / Trail Select */}
-                <div className="grid grid-cols-2 gap-2">
-                  <select
-                    value={mountainId}
-                    onChange={(e) => handleMountainChange(e.target.value)}
-                    aria-label="Pilih Gunung"
-                    className="min-h-[40px] rounded-xl border border-[#DCE3D6] bg-white px-2.5 text-xs font-medium text-[#1B3B2B] focus:border-[#1B3B2B] focus:outline-none"
-                  >
-                    {MOUNTAIN_REGISTRY.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.mountain_name}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={trailName}
-                    onChange={(e) => setTrailName(e.target.value)}
-                    aria-label="Pilih Jalur"
-                    className="min-h-[40px] rounded-xl border border-[#DCE3D6] bg-white px-2.5 text-xs font-medium text-[#1B3B2B] focus:border-[#1B3B2B] focus:outline-none"
-                  >
-                    {(selectedMountain?.trails ?? []).map((t) => (
-                      <option key={t.id} value={t.trail_name}>
-                        Jalur {t.trail_name}
-                      </option>
-                    ))}
-                  </select>
+                {/* Mountain / Trail Select + Manual Option */}
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={mountainId}
+                      onChange={(e) => handleMountainChange(e.target.value)}
+                      aria-label="Pilih Gunung"
+                      className="min-h-[40px] rounded-xl border border-[#DCE3D6] bg-white px-2.5 text-xs font-medium text-[#1B3B2B] focus:border-[#1B3B2B] focus:outline-none"
+                    >
+                      {MOUNTAIN_REGISTRY.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.mountain_name}
+                        </option>
+                      ))}
+                      <option value={MANUAL_OPTION}>Lainnya (Ketik Manual)</option>
+                    </select>
+                    <select
+                      value={mountainId === MANUAL_OPTION ? MANUAL_OPTION : trailName}
+                      disabled={mountainId === MANUAL_OPTION}
+                      onChange={(e) => setTrailName(e.target.value)}
+                      aria-label="Pilih Jalur"
+                      className="min-h-[40px] rounded-xl border border-[#DCE3D6] bg-white px-2.5 text-xs font-medium text-[#1B3B2B] focus:border-[#1B3B2B] focus:outline-none disabled:opacity-60"
+                    >
+                      {(selectedMountain?.trails ?? []).map((t) => (
+                        <option key={t.id} value={t.trail_name}>
+                          Jalur {t.trail_name}
+                        </option>
+                      ))}
+                      <option value={MANUAL_OPTION}>Lainnya (Ketik Manual)</option>
+                    </select>
+                  </div>
+
+                  {(mountainId === MANUAL_OPTION || trailName === MANUAL_OPTION) && (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {mountainId === MANUAL_OPTION && (
+                        <input
+                          type="text"
+                          value={manualMountainName}
+                          onChange={(e) => setManualMountainName(e.target.value)}
+                          placeholder="Ketik nama gunung..."
+                          className="min-h-[38px] rounded-xl border border-[#DCE3D6] bg-white px-3 text-xs text-[#1B3B2B] focus:border-[#1B3B2B] focus:outline-none"
+                        />
+                      )}
+                      <input
+                        type="text"
+                        value={manualTrailName}
+                        onChange={(e) => setManualTrailName(e.target.value)}
+                        placeholder="Ketik nama jalur / pos..."
+                        className={`min-h-[38px] rounded-xl border border-[#DCE3D6] bg-white px-3 text-xs text-[#1B3B2B] focus:border-[#1B3B2B] focus:outline-none ${
+                          mountainId !== MANUAL_OPTION ? 'sm:col-span-2' : ''
+                        }`}
+                      />
+                    </div>
+                  )}
                 </div>
 
                 {/* Dark Green Viewfinder Card */}
                 <div className="rounded-3xl bg-[#1B3B2B] p-4 text-[#F8F9F5] shadow-sm">
-                  <div className="mb-3">
+                  <div className="mb-3 flex items-center justify-between">
                     <span className="inline-block rounded-full bg-[#C8E3A6] px-3 py-1 text-[11px] font-bold text-[#1B3B2B]">
                       Sebelum mendaki
                     </span>
+                    {checkinPhotoUrls.length > 0 && (
+                      <span className="font-mono text-[11px] font-bold text-[#C8E3A6]">
+                        {checkinPhotoUrls.length}/6 foto
+                      </span>
+                    )}
                   </div>
 
-                  <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[#C8E3A6]/45 bg-[#163124] px-4 py-10 text-center">
-                    <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-[#C8E3A6]/30 bg-[#1B3B2B]">
-                      <Camera className="h-5 w-5 text-[#C8E3A6]" aria-hidden="true" />
+                  {checkinPhotoUrls.length === 0 ? (
+                    <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[#C8E3A6]/45 bg-[#163124] px-4 py-10 text-center">
+                      <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-[#C8E3A6]/30 bg-[#1B3B2B]">
+                        <Camera className="h-5 w-5 text-[#C8E3A6]" aria-hidden="true" />
+                      </div>
+                      <p className="text-sm font-bold text-[#F8F9F5]">
+                        Foto semua bawaanmu.
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-[#C8E3A6]/80">
+                        Makanan, minuman, dan kemasannya (bisa lebih dari 1 foto).
+                      </p>
                     </div>
-                    <p className="text-sm font-bold text-[#F8F9F5]">
-                      Semua bawaan, satu foto.
-                    </p>
-                    <p className="mt-0.5 text-[11px] text-[#C8E3A6]/80">
-                      Makanan, minuman, dan kemasannya.
-                    </p>
-                  </div>
+                  ) : (
+                    <div className="grid grid-cols-3 gap-2">
+                      {checkinPhotoUrls.map((url, idx) => (
+                        <div
+                          key={`${idx}-${url.slice(0, 24)}`}
+                          className="relative aspect-square overflow-hidden rounded-xl border border-[#C8E3A6]/35 bg-[#163124]"
+                        >
+                          <img
+                            src={url}
+                            alt={`Foto bawaan ${idx + 1}`}
+                            className="h-full w-full object-cover"
+                          />
+                          <button
+                            type="button"
+                            aria-label={`Hapus foto ${idx + 1}`}
+                            onClick={() =>
+                              setCheckinPhotoUrls((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-[#0F2419]/85 text-white hover:bg-[#B34232]"
+                          >
+                            <X className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      ))}
+                      {checkinPhotoUrls.length < 6 && (
+                        <button
+                          type="button"
+                          onClick={() => setCameraContext({ mode: 'checkin' })}
+                          className="flex aspect-square flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-[#C8E3A6]/50 bg-[#163124] text-[10px] font-bold text-[#C8E3A6] hover:bg-[#1E4432]"
+                        >
+                          <Plus className="h-4 w-4" aria-hidden="true" />
+                          <span>Tambah</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Biar fotonya mudah dicek */}
@@ -603,7 +890,7 @@ export function HikerWorkspace({
                       <div>
                         <p className="text-xs font-bold text-[#1B3B2B]">Susun semua barang</p>
                         <p className="text-[11px] text-[#5C6F63]">
-                          Letakkan bawaan di permukaan datar.
+                          Letakkan bawaan di permukaan datar, atau pisah ke beberapa foto.
                         </p>
                       </div>
                     </div>
@@ -624,43 +911,74 @@ export function HikerWorkspace({
 
               {/* Bottom Action Buttons */}
               <div className="space-y-2 pt-3 text-center">
-                <button
-                  type="button"
-                  onClick={() => setCameraContext({ mode: 'checkin' })}
-                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-[#C8E3A6] px-4 py-2.5 text-sm font-bold text-[#1B3B2B] transition hover:bg-[#BAE08F]"
-                >
-                  <Camera className="h-4 w-4" aria-hidden="true" />
-                  <span>Buka kamera</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => checkinGalleryInputRef.current?.click()}
-                  className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 text-xs font-semibold text-[#1B3B2B] hover:underline"
-                >
-                  <ImageIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Pilih dari galeri</span>
-                </button>
+                {checkinPhotoUrls.length > 0 ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void processCheckinImages(checkinPhotoUrls)}
+                      className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-[#1B3B2B] px-4 py-2.5 text-sm font-bold text-[#F8F9F5] transition hover:bg-[#142D20]"
+                    >
+                      <span>Analisis &amp; Tinjau ({checkinPhotoUrls.length} Foto)</span>
+                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCameraContext({ mode: 'checkin' })}
+                        className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-[#C8E3A6] px-3 text-xs font-bold text-[#1B3B2B]"
+                      >
+                        <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Tambah Kamera</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => checkinGalleryInputRef.current?.click()}
+                        className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-[#DCE3D6] bg-white px-3 text-xs font-bold text-[#1B3B2B]"
+                      >
+                        <ImageIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Tambah Galeri</span>
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setCameraContext({ mode: 'checkin' })}
+                      className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-[#C8E3A6] px-4 py-2.5 text-sm font-bold text-[#1B3B2B] transition hover:bg-[#BAE08F]"
+                    >
+                      <Camera className="h-4 w-4" aria-hidden="true" />
+                      <span>Buka kamera</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => checkinGalleryInputRef.current?.click()}
+                      className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 text-xs font-semibold text-[#1B3B2B] hover:underline"
+                    >
+                      <ImageIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Pilih dari galeri (bisa multi-foto)</span>
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           )}
 
-          {/* STEP 2: TINJAU (GEMINI VISION DETECTION + +/- ADJUSTMENT + REUSABLE EXCLUSION) */}
+          {/* STEP 2: TINJAU (4 KATEGORI SINKRON, TANPA ESTIMASI KG) */}
           {docStep === 2 && (
             <div className="mt-5 flex-1 space-y-4">
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <h2 className="text-lg font-bold text-[#1B3B2B]">Tinjau deteksi barang</h2>
                   <p className="text-xs text-[#5C6F63]">
-                    Gemini Vision mengelompokkan 4 kategori sampah &amp; mengecualikan wadah pakai ulang.
+                    {checkinPhotoUrls.length} foto dianalisis ke 4 kategori sampah; wadah pakai ulang otomatis dikecualikan.
                   </p>
                 </div>
-                {checkinPhotoUrl && (
+                {checkinPhotoUrls.length > 0 && (
                   <button
                     type="button"
                     disabled={isAnalyzingCheckin}
-                    onClick={() =>
-                      void processCheckinImage(checkinPhotoUrl, checkinPhotoInfo ?? 'Foto ulang')
-                    }
+                    onClick={() => void processCheckinImages(checkinPhotoUrls)}
                     className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-[#DCE3D6] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#1B3B2B]"
                   >
                     <RefreshCw
@@ -672,14 +990,21 @@ export function HikerWorkspace({
                 )}
               </div>
 
-              {checkinPhotoUrl && (
-                <div className="overflow-hidden rounded-2xl border border-[#DCE3D6] bg-[#1B3B2B]">
-                  <img
-                    src={checkinPhotoUrl}
-                    alt="Foto barang sebelum mendaki"
-                    referrerPolicy="no-referrer"
-                    className="max-h-48 w-full object-contain"
-                  />
+              {checkinPhotoUrls.length > 0 && (
+                <div className="grid grid-cols-3 gap-2">
+                  {checkinPhotoUrls.map((url, idx) => (
+                    <div
+                      key={`${idx}-${url.slice(0, 20)}`}
+                      className="overflow-hidden rounded-xl border border-[#DCE3D6] bg-[#1B3B2B]"
+                    >
+                      <img
+                        src={url}
+                        alt={`Foto check-in ${idx + 1}`}
+                        referrerPolicy="no-referrer"
+                        className="h-24 w-full object-cover"
+                      />
+                    </div>
+                  ))}
                 </div>
               )}
 
@@ -687,9 +1012,9 @@ export function HikerWorkspace({
                 <div className="flex items-center gap-3 rounded-2xl border border-[#DCE3D6] bg-[#E8F0E4] p-3.5 text-xs text-[#1B3B2B]">
                   <Loader2 className="h-5 w-5 shrink-0 animate-spin" aria-hidden="true" />
                   <div>
-                    <p className="font-bold">Menganalisis via Gemini Multimodal Vision...</p>
+                    <p className="font-bold">Menganalisis {checkinPhotoUrls.length} foto...</p>
                     <p className="text-[11px] text-[#5C6F63]">
-                      Mengklasifikasi plastic_bottle, food_wrapper, metal_can, other_waste &amp; reusable_gear.
+                      Mengelompokkan Botol, Bungkus, Kaleng, dan Sampah serta mengecualikan wadah pakai ulang.
                     </p>
                   </div>
                 </div>
@@ -702,16 +1027,16 @@ export function HikerWorkspace({
                 >
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                   <div>
-                    <p className="font-bold">Analisis Gemini Vision Memerlukan Perhatian</p>
+                    <p className="font-bold">Analisis Foto Memerlukan Perhatian</p>
                     <p className="mt-0.5">{checkinError}</p>
                     <p className="mt-1 text-[11px] text-[#5C6F63]">
-                      Kamu tetap bisa menambahkan item secara manual di bawah untuk melanjutkan check-in &amp; QR.
+                      Kamu tetap bisa menambahkan atau mengoreksi item secara manual di bawah.
                     </p>
                   </div>
                 </div>
               )}
 
-              {/* 4-Category Summary */}
+              {/* 4-Category Summary (Always synced with item list) */}
               <div className="grid grid-cols-4 gap-1.5">
                 {WASTE_CATEGORIES.map((cat) => (
                   <div
@@ -719,7 +1044,7 @@ export function HikerWorkspace({
                     className="rounded-xl border border-[#DCE3D6] bg-white px-2 py-2 text-center"
                   >
                     <p className="truncate text-[10px] font-medium text-[#5C6F63]">
-                      {WASTE_CATEGORY_META[cat].label.split(' ')[0]}
+                      {WASTE_CATEGORY_META[cat].shortLabel}
                     </p>
                     <p className="font-mono text-base font-bold text-[#1B3B2B] tabular-nums">
                       {expectedTotalsByCat[cat]}
@@ -728,7 +1053,7 @@ export function HikerWorkspace({
                 ))}
               </div>
 
-              {/* Expected Waste Items List with (+/-) */}
+              {/* Expected Waste Items List with (+/-), NO kg weights */}
               <div className="space-y-2">
                 <p className="flex items-center gap-1.5 text-xs font-bold text-[#1B3B2B]">
                   <Layers className="h-3.5 w-3.5" aria-hidden="true" />
@@ -751,8 +1076,7 @@ export function HikerWorkspace({
                             {item.item_label}
                           </p>
                           <p className="text-[10px] text-[#5C6F63]">
-                            {WASTE_CATEGORY_META[item.category].label} ·{' '}
-                            {Math.round(item.confidence * 100)}%
+                            {WASTE_CATEGORY_META[item.category].label}
                           </p>
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">
@@ -790,7 +1114,7 @@ export function HikerWorkspace({
                     type="text"
                     value={newItemLabel}
                     onChange={(e) => setNewItemLabel(e.target.value)}
-                    placeholder="Tambah item (mis. Botol 600ml)"
+                    placeholder="Tambah item (mis. Botol Air Mineral)"
                     className="col-span-6 min-h-[36px] rounded-lg border border-[#DCE3D6] bg-[#F8F9F5] px-2.5 text-xs focus:border-[#1B3B2B] focus:outline-none"
                   />
                   <select
@@ -800,7 +1124,7 @@ export function HikerWorkspace({
                   >
                     {WASTE_CATEGORIES.map((c) => (
                       <option key={c} value={c}>
-                        {WASTE_CATEGORY_META[c].label}
+                        {WASTE_CATEGORY_META[c].shortLabel}
                       </option>
                     ))}
                   </select>
@@ -818,7 +1142,7 @@ export function HikerWorkspace({
                 <div className="space-y-1.5 rounded-2xl border border-[#DCE3D6] bg-[#E8F0E4]/65 p-3">
                   <p className="flex items-center gap-1.5 text-xs font-bold text-[#1B3B2B]">
                     <PackageCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Wadah Pakai Ulang Dikecualikan ({excludedReusableGear.length})</span>
+                    <span>Perlengkapan Pakai Ulang Dikecualikan ({excludedReusableGear.length})</span>
                   </p>
                   {excludedReusableGear.map((gear) => (
                     <p key={gear.id} className="text-[11px] text-[#5C6F63]">
@@ -840,13 +1164,13 @@ export function HikerWorkspace({
             </div>
           )}
 
-          {/* STEP 3: SIMPAN & QR CODE CHECK-IN */}
+          {/* STEP 3: SIMPAN & QR CODE CHECK-IN (TANPA TOMBOL VERIFIKASI PETUGAS LANGSUNG) */}
           {docStep === 3 && savedCheckinSession && savedCheckinSession.checkin_qr_payload && (
             <div className="mt-5 flex-1 space-y-4">
               <div className="rounded-2xl border border-[#DCE3D6] bg-[#E8F0E4] p-3.5 text-xs text-[#1B3B2B]">
-                <p className="font-bold">Pendakian tersimpan persisten &amp; muncul di Riwayat</p>
+                <p className="font-bold">Pendakian tersimpan &amp; masuk ke Riwayat</p>
                 <p className="mt-0.5 text-[#5C6F63]">
-                  Tunjukkan QR Code Check-in di bawah kepada Petugas Basecamp untuk mengaktifkan status mendaki.
+                  Tunjukkan QR Code Check-in atau kode unik di bawah kepada Petugas Basecamp saat berangkat mendaki.
                 </p>
               </div>
 
@@ -855,6 +1179,7 @@ export function HikerWorkspace({
                 subtitle={`${savedCheckinSession.mountain_name} · Jalur ${savedCheckinSession.trail_name}`}
                 payloadJson={savedCheckinSession.checkin_qr_payload}
                 digest={savedCheckinSession.checkin_qr_digest ?? ''}
+                uniqueCode={savedCheckinSession.checkin_code}
                 hikerId={savedCheckinSession.hiker_id ?? hikerUniqueId}
                 downloadFileName={`huluguard-checkin-${savedCheckinSession.hiker_id ?? hikerUniqueId}.png`}
                 badgeText="SIAP VERIFIKASI PETUGAS"
@@ -876,11 +1201,14 @@ export function HikerWorkspace({
                 </button>
                 <button
                   type="button"
-                  onClick={onSwitchToOfficerPortal}
-                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-2xl bg-[#C8E3A6] px-3 py-2 text-xs font-bold text-[#1B3B2B]"
+                  onClick={() => {
+                    setInDocumentationFlow(false);
+                    setActiveTab('dashboard');
+                  }}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-2xl border border-[#DCE3D6] bg-white px-3 py-2 text-xs font-bold text-[#1B3B2B]"
                 >
-                  <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                  <span>Verifikasi via Mode Petugas</span>
+                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                  <span>Kembali ke Dashboard</span>
                 </button>
               </div>
             </div>
@@ -895,25 +1223,29 @@ export function HikerWorkspace({
   }
 
   // =========================================================================
-  // MAIN HIKER SHELL (HEADER + ACTIVE TAB + BOTTOM NAV)
+  // MAIN HIKER SHELL (HEADER + NOTIFICATIONS DRAWER + ACTIVE TAB + BOTTOM NAV)
   // =========================================================================
   return (
     <div className="min-h-dvh bg-[#EDF1EA] sm:py-6">
-      {/* Hidden Gallery Input for Descent Upload inside Riwayat */}
+      {/* Hidden Gallery Input for Multi-Photo Descent Upload inside Riwayat */}
       <input
         ref={descentGalleryInputRef}
         type="file"
         accept="image/*"
+        multiple
         className="hidden"
         onChange={async (e) => {
-          const file = e.target.files?.[0];
+          const files = Array.from(e.target.files ?? []).slice(0, 6);
           e.target.value = '';
           const targetId = descentTargetIdRef.current;
-          if (!file || !targetId) return;
-          const targetSession = allSessions.find((s) => s.id === targetId);
-          if (!targetSession) return;
-          const comp = await compressImageFile(file, 1024, 0.82);
-          await processDescentImageForSession(targetSession, comp.dataUrl);
+          if (files.length === 0 || !targetId) return;
+          const compressed = await Promise.all(
+            files.map((f) => compressImageFile(f, 1024, 0.82))
+          );
+          stageDescentPhotos(
+            targetId,
+            compressed.map((c) => c.dataUrl)
+          );
         }}
       />
 
@@ -923,11 +1255,9 @@ export function HikerWorkspace({
           subtitle="Foto sampah turun gunung"
           onClose={() => setCameraContext(null)}
           onCaptureDataUrl={(dataUrl) => {
-            const target = allSessions.find((s) => s.id === cameraContext.sessionId);
+            const targetId = cameraContext.sessionId;
             setCameraContext(null);
-            if (target) {
-              void processDescentImageForSession(target, dataUrl);
-            }
+            stageDescentPhotos(targetId, [dataUrl]);
           }}
         />
       )}
@@ -948,13 +1278,13 @@ export function HikerWorkspace({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setActiveTab('riwayat')}
-                aria-label="Lihat notifikasi & riwayat aktif"
+                onClick={() => setShowNotificationsDrawer((prev) => !prev)}
+                aria-label="Buka notifikasi"
                 className="relative inline-flex h-10 w-10 items-center justify-center rounded-full border border-[#DCE3D6] bg-white text-[#1B3B2B] hover:bg-[#E8F0E4]"
               >
                 <Bell className="h-4 w-4" aria-hidden="true" />
-                {activeInProgressHike && (
-                  <span className="absolute right-2.5 top-2.5 h-2 w-2 rounded-full bg-[#1B3B2B]" />
+                {unreadNotifCount > 0 && (
+                  <span className="absolute right-2 top-2 h-2.5 w-2.5 rounded-full bg-[#B34232] ring-2 ring-white" />
                 )}
               </button>
               <button
@@ -968,6 +1298,82 @@ export function HikerWorkspace({
               </button>
             </div>
           </header>
+
+          {/* Working Notifications Panel */}
+          {showNotificationsDrawer && (
+            <section
+              aria-label="Panel Notifikasi"
+              className="rounded-2xl border border-[#DCE3D6] bg-white p-3.5 shadow-sm space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-[#EEF2EB] pb-2">
+                <p className="text-xs font-bold text-[#1B3B2B]">
+                  Notifikasi ({hikerNotifications.length})
+                </p>
+                <div className="flex items-center gap-2">
+                  {unreadNotifCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void onMarkAllNotificationsRead()}
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-[#1B3B2B] hover:underline"
+                    >
+                      <Check className="h-3 w-3" aria-hidden="true" />
+                      <span>Tandai dibaca</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowNotificationsDrawer(false)}
+                    aria-label="Tutup notifikasi"
+                    className="text-[#5C6F63] hover:text-[#1B3B2B]"
+                  >
+                    <X className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+
+              {hikerNotifications.length === 0 ? (
+                <p className="py-3 text-center text-xs text-[#5C6F63]">
+                  Belum ada notifikasi dari Petugas atau status verifikasi.
+                </p>
+              ) : (
+                <div className="max-h-56 space-y-2 overflow-y-auto">
+                  {hikerNotifications.map((notif) => (
+                    <button
+                      key={notif.id}
+                      type="button"
+                      onClick={() => {
+                        setShowNotificationsDrawer(false);
+                        if (notif.session_id) {
+                          setActiveTab('riwayat');
+                          setSelectedHistoryId(notif.session_id);
+                        }
+                      }}
+                      className={`w-full rounded-xl border p-2.5 text-left transition ${
+                        notif.tone === 'warning'
+                          ? 'border-[#B34232]/25 bg-[#FDF1EF]/70'
+                          : notif.tone === 'success'
+                          ? 'border-[#C8E3A6] bg-[#E8F0E4]/65'
+                          : 'border-[#DCE3D6] bg-[#F8F9F5]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[#1B3B2B]">{notif.title}</span>
+                        {!notif.read && (
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-[#1B3B2B]" />
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] leading-snug text-[#5C6F63]">
+                        {notif.message}
+                      </p>
+                      <p className="mt-1 text-[10px] text-[#8E9E93]">
+                        {formatDateTimeId(notif.created_at)}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
 
           {toastNotice && (
             <div className="rounded-2xl border border-[#C8E3A6] bg-[#E8F0E4] px-3.5 py-2.5 text-xs font-medium text-[#1B3B2B]">
@@ -990,7 +1396,7 @@ export function HikerWorkspace({
                 </p>
               </div>
 
-              {/* 2 Stat Cards (Exact Reference Layout) */}
+              {/* 2 Stat Cards */}
               <div className="grid grid-cols-2 gap-3">
                 <div className="flex flex-col justify-between rounded-2xl bg-[#1B3B2B] p-4 text-[#F8F9F5]">
                   <Mountain className="h-4 w-4 text-[#C8E3A6]" aria-hidden="true" />
@@ -1033,7 +1439,10 @@ export function HikerWorkspace({
 
                 <div className="mt-4 grid grid-cols-6 items-end gap-2 pt-3">
                   {monthlyActivity.map((bar) => {
-                    const heightPct = Math.max(18, Math.round((bar.count / maxActivity) * 86));
+                    const heightPct =
+                      bar.count === 0
+                        ? 8
+                        : Math.max(18, Math.round((bar.count / maxActivity) * 86));
                     return (
                       <div key={bar.label} className="flex flex-col items-center gap-1.5">
                         <span className="font-mono text-[10px] font-bold text-[#5C6F63] tabular-nums">
@@ -1043,7 +1452,11 @@ export function HikerWorkspace({
                           <div
                             style={{ height: `${heightPct}%` }}
                             className={`w-6 rounded-t-lg transition-all ${
-                              bar.active ? 'bg-[#1B3B2B]' : 'bg-[#C4D6B6]'
+                              bar.count === 0
+                                ? 'bg-[#E8F0E4]'
+                                : bar.active
+                                ? 'bg-[#1B3B2B]'
+                                : 'bg-[#C4D6B6]'
                             }`}
                           />
                         </div>
@@ -1064,32 +1477,30 @@ export function HikerWorkspace({
               <section className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <h2 className="text-sm font-bold text-[#1B3B2B]">Badge kamu</h2>
-                  <span className="text-[11px] font-medium text-[#5C6F63]">3 diraih</span>
+                  <span className="text-[11px] font-medium text-[#5C6F63]">
+                    {earnedBadgeCount} diraih
+                  </span>
                 </div>
                 <div className="grid grid-cols-3 gap-2">
-                  <div className="flex flex-col items-center rounded-2xl border border-[#DCE3D6] bg-white p-3 text-center">
-                    <div className="mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl bg-[#F0F4ED] text-[#1B3B2B]">
-                      <Footprints className="h-4 w-4" aria-hidden="true" />
-                    </div>
-                    <p className="text-[11px] font-bold text-[#1B3B2B]">Langkah awal</p>
-                    <p className="text-[9px] text-[#5C6F63]">Pendakian pertama</p>
-                  </div>
-
-                  <div className="flex flex-col items-center rounded-2xl border border-[#DCE3D6] bg-white p-3 text-center">
-                    <div className="mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl bg-[#E8F0E4] text-[#1B3B2B]">
-                      <Leaf className="h-4 w-4" aria-hidden="true" />
-                    </div>
-                    <p className="text-[11px] font-bold text-[#1B3B2B]">Sahabat alam</p>
-                    <p className="text-[9px] text-[#5C6F63]">5 kg terkumpul</p>
-                  </div>
-
-                  <div className="flex flex-col items-center rounded-2xl border border-[#DCE3D6] bg-white p-3 text-center">
-                    <div className="mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl bg-[#F0F4ED] text-[#1B3B2B]">
-                      <Shield className="h-4 w-4" aria-hidden="true" />
-                    </div>
-                    <p className="text-[11px] font-bold text-[#1B3B2B]">Penjaga jalur</p>
-                    <p className="text-[9px] text-[#5C6F63]">10 pendakian</p>
-                  </div>
+                  {earnedBadges.map((b) => {
+                    const Icon = b.icon;
+                    return (
+                      <div
+                        key={b.title}
+                        className={`flex flex-col items-center rounded-2xl border border-[#DCE3D6] bg-white p-3 text-center ${
+                          b.earned ? '' : 'opacity-55'
+                        }`}
+                      >
+                        <div
+                          className={`mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl text-[#1B3B2B] ${b.bgClass}`}
+                        >
+                          <Icon className="h-4 w-4" aria-hidden="true" />
+                        </div>
+                        <p className="text-[11px] font-bold text-[#1B3B2B]">{b.title}</p>
+                        <p className="text-[9px] text-[#5C6F63]">{b.desc}</p>
+                      </div>
+                    );
+                  })}
                 </div>
               </section>
 
@@ -1111,7 +1522,8 @@ export function HikerWorkspace({
                       {getStageLabel(
                         activeInProgressHike.expedition_stage,
                         activeInProgressHike.final_status
-                      ).text} · Ketuk untuk QR &amp; Lapor Turun
+                      ).text}{' '}
+                      · Ketuk untuk QR &amp; Lapor Turun
                     </p>
                   </div>
                   <ChevronRight className="h-4 w-4 shrink-0 text-[#1B3B2B]" aria-hidden="true" />
@@ -1146,7 +1558,7 @@ export function HikerWorkspace({
                 <div>
                   <h1 className="text-lg font-bold text-[#1B3B2B]">Riwayat Pendakian</h1>
                   <p className="text-xs text-[#5C6F63]">
-                    Tersimpan persisten &amp; tahan offline ({allSessions.length} catatan)
+                    Tersimpan aman &amp; siap akses offline ({visibleHistorySessions.length} catatan)
                   </p>
                 </div>
                 <button
@@ -1201,22 +1613,27 @@ export function HikerWorkspace({
                       </span>
                     </div>
 
-                    {/* Check-in Photo */}
-                    {selectedHistorySession.checkin_photo_url && (
+                    {/* Check-in Photos (Multi-photo support) */}
+                    {getSessionCheckinPhotos(selectedHistorySession).length > 0 && (
                       <div className="overflow-hidden rounded-xl border border-[#DCE3D6] bg-[#F8F9F5]">
                         <p className="border-b border-[#DCE3D6] px-3 py-1.5 text-[11px] font-bold text-[#1B3B2B]">
-                          Foto Barang Sebelum Mendaki
+                          Foto Sebelum Mendaki ({getSessionCheckinPhotos(selectedHistorySession).length})
                         </p>
-                        <img
-                          src={selectedHistorySession.checkin_photo_url}
-                          alt="Foto check-in pendaki"
-                          referrerPolicy="no-referrer"
-                          className="max-h-48 w-full object-contain bg-[#1B3B2B]/5"
-                        />
+                        <div className="grid grid-cols-2 gap-1.5 p-2">
+                          {getSessionCheckinPhotos(selectedHistorySession).map((url, idx) => (
+                            <img
+                              key={`${idx}-${url.slice(0, 20)}`}
+                              src={url}
+                              alt={`Foto sebelum mendaki ${idx + 1}`}
+                              referrerPolicy="no-referrer"
+                              className="h-32 w-full rounded-lg bg-[#1B3B2B]/5 object-cover"
+                            />
+                          ))}
+                        </div>
                       </div>
                     )}
 
-                    {/* Expected Waste List */}
+                    {/* Expected Waste List + Synced Category Pills (No kg weight) */}
                     <div className="space-y-1.5">
                       <p className="text-xs font-bold text-[#1B3B2B]">
                         Daftar Barang Target Sampah ({selectedHistorySession.expected_waste_list.length} jenis)
@@ -1243,19 +1660,20 @@ export function HikerWorkspace({
                       </div>
                     </div>
 
-                    {/* Check-in QR Code (Always accessible offline in Riwayat) */}
+                    {/* Check-in QR Code */}
                     {selectedHistorySession.checkin_qr_payload && (
                       <PrototypeQrCard
                         title="QR Code Check-in"
                         subtitle={`${selectedHistorySession.group_name} · ${selectedHistorySession.mountain_name}`}
                         payloadJson={selectedHistorySession.checkin_qr_payload}
                         digest={selectedHistorySession.checkin_qr_digest ?? ''}
+                        uniqueCode={selectedHistorySession.checkin_code}
                         hikerId={selectedHistorySession.hiker_id ?? hikerUniqueId}
                         downloadFileName={`huluguard-checkin-${selectedHistorySession.hiker_id ?? 'qr'}.png`}
                         badgeText={
                           selectedHistorySession.checkin_verified_at
                             ? 'AKTIF MENDAKI'
-                            : 'BELUM DIVERIFIKASI'
+                            : 'SIAP VERIFIKASI'
                         }
                         badgeTone={
                           selectedHistorySession.checkin_verified_at ? 'forest' : 'earth'
@@ -1263,7 +1681,7 @@ export function HikerWorkspace({
                       />
                     )}
 
-                    {/* Descent Reporting Section */}
+                    {/* Descent Reporting Section (Never blocked by check-in verification status) */}
                     {!selectedHistorySession.is_sample &&
                       selectedHistorySession.expedition_stage !== 'CLEARED' && (
                         <div className="space-y-2.5 rounded-2xl border border-[#1B3B2B]/15 bg-[#E8F0E4]/65 p-3.5">
@@ -1272,14 +1690,68 @@ export function HikerWorkspace({
                               Turun Gunung? Laporkan Sampah Turun
                             </p>
                             <p className="text-[11px] text-[#5C6F63]">
-                              Gemini Vision mencocokkan foto sampah turun (termasuk kemasan gepeng/terlipat) dengan foto check-in di atas.
+                              Unggah 1 atau beberapa foto sampah turun. Sistem membandingkan otomatis dengan catatan Sebelum Mendaki di atas.
                             </p>
                           </div>
+
+                          {(stagedDescentBySession[selectedHistorySession.id] ?? []).length > 0 && (
+                            <div className="space-y-2">
+                              <div className="grid grid-cols-3 gap-1.5">
+                                {(stagedDescentBySession[selectedHistorySession.id] ?? []).map(
+                                  (url, idx) => (
+                                    <div
+                                      key={`${idx}-${url.slice(0, 20)}`}
+                                      className="relative aspect-square overflow-hidden rounded-xl border border-[#DCE3D6] bg-white"
+                                    >
+                                      <img
+                                        src={url}
+                                        alt={`Foto turun ${idx + 1}`}
+                                        className="h-full w-full object-cover"
+                                      />
+                                      <button
+                                        type="button"
+                                        aria-label={`Hapus foto turun ${idx + 1}`}
+                                        onClick={() =>
+                                          setStagedDescentBySession((prev) => ({
+                                            ...prev,
+                                            [selectedHistorySession.id]: (
+                                              prev[selectedHistorySession.id] ?? []
+                                            ).filter((_, i) => i !== idx),
+                                          }))
+                                        }
+                                        className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-[#0F2419]/85 text-white"
+                                      >
+                                        <X className="h-3 w-3" aria-hidden="true" />
+                                      </button>
+                                    </div>
+                                  )
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                disabled={isAnalyzingDescentId === selectedHistorySession.id}
+                                onClick={() =>
+                                  void processDescentImagesForSession(
+                                    selectedHistorySession,
+                                    stagedDescentBySession[selectedHistorySession.id] ?? []
+                                  )
+                                }
+                                className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-[#1B3B2B] px-3 text-xs font-bold text-[#F8F9F5]"
+                              >
+                                <Award className="h-4 w-4" aria-hidden="true" />
+                                <span>
+                                  Cocokkan{' '}
+                                  {(stagedDescentBySession[selectedHistorySession.id] ?? []).length}{' '}
+                                  Foto Turun
+                                </span>
+                              </button>
+                            </div>
+                          )}
 
                           {isAnalyzingDescentId === selectedHistorySession.id ? (
                             <div className="flex items-center gap-2 rounded-xl bg-white p-3 text-xs text-[#1B3B2B]">
                               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                              <span>Mencocokkan foto sebelum-sesudah via Gemini Vision...</span>
+                              <span>Mencocokkan foto sebelum-sesudah...</span>
                             </div>
                           ) : (
                             <div className="grid grid-cols-2 gap-2">
@@ -1318,9 +1790,9 @@ export function HikerWorkspace({
                                   <button
                                     type="button"
                                     onClick={() =>
-                                      void processDescentImageForSession(
+                                      void processDescentImagesForSession(
                                         selectedHistorySession,
-                                        lastDescentAttempt.photoDataUrl
+                                        lastDescentAttempt.photoDataUrls
                                       )
                                     }
                                     className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#1B3B2B] px-3 py-1.5 text-[11px] font-bold text-[#F8F9F5] transition hover:bg-[#142D20]"
@@ -1334,58 +1806,92 @@ export function HikerWorkspace({
                         </div>
                       )}
 
-                    {/* Descent Photo + Matching Result + Descent QR */}
-                    {selectedHistorySession.descent_analysis && (
-                      <div className="space-y-2.5 border-t border-[#EEF2EB] pt-3">
-                        {selectedHistorySession.descent_photo_url && (
-                          <div className="overflow-hidden rounded-xl border border-[#DCE3D6]">
-                            <p className="border-b border-[#DCE3D6] bg-[#F8F9F5] px-3 py-1.5 text-[11px] font-bold text-[#1B3B2B]">
-                              Foto Sampah Turun (Descent)
-                            </p>
-                            <img
-                              src={selectedHistorySession.descent_photo_url}
-                              alt="Foto sampah turun"
-                              referrerPolicy="no-referrer"
-                              className="max-h-48 w-full object-contain bg-[#1B3B2B]/5"
-                            />
+                    {/* Descent Photo + Concise Discrepancy Highlights + Descent QR */}
+                    {selectedHistorySession.descent_analysis && (() => {
+                      const summary = buildDiscrepancyHighlights({
+                        recommendedStatus: selectedHistorySession.descent_analysis.recommended_status,
+                        comparisonRows: selectedHistorySession.descent_analysis.comparison_rows,
+                        extraItems: selectedHistorySession.descent_analysis.extra_items_found,
+                      });
+                      const descentPhotos = getSessionDescentPhotos(selectedHistorySession);
+                      return (
+                        <div className="space-y-2.5 border-t border-[#EEF2EB] pt-3">
+                          {descentPhotos.length > 0 && (
+                            <div className="overflow-hidden rounded-xl border border-[#DCE3D6]">
+                              <p className="border-b border-[#DCE3D6] bg-[#F8F9F5] px-3 py-1.5 text-[11px] font-bold text-[#1B3B2B]">
+                                Foto Sampah Turun ({descentPhotos.length})
+                              </p>
+                              <div className="grid grid-cols-2 gap-1.5 p-2">
+                                {descentPhotos.map((url, idx) => (
+                                  <img
+                                    key={`${idx}-${url.slice(0, 20)}`}
+                                    src={url}
+                                    alt={`Foto sampah turun ${idx + 1}`}
+                                    referrerPolicy="no-referrer"
+                                    className="h-32 w-full rounded-lg bg-[#1B3B2B]/5 object-cover"
+                                  />
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          <div
+                            className={`rounded-xl border p-3 text-xs ${
+                              summary.hasShortfall
+                                ? 'border-[#B34232]/25 bg-[#FDF1EF] text-[#B34232]'
+                                : 'border-[#C8E3A6] bg-[#E8F0E4]/75 text-[#1B3B2B]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold">
+                                Status: {selectedHistorySession.final_status}
+                              </span>
+                              <span className="font-mono text-[11px] font-bold">
+                                {summary.headline}
+                              </span>
+                            </div>
                           </div>
-                        )}
 
-                        <div className="rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] p-3 text-xs text-[#1B3B2B]">
-                          <p className="flex items-center gap-1.5 font-bold">
-                            <Sparkles className="h-3.5 w-3.5 text-[#8C623D]" aria-hidden="true" />
-                            <span>
-                              Hasil Pencocokan AI: {selectedHistorySession.descent_analysis.recommended_status}
-                            </span>
-                          </p>
-                          <p className="mt-1 text-[11px] leading-relaxed text-[#5C6F63]">
-                            {selectedHistorySession.descent_analysis.ai_explanation}
-                          </p>
+                          {selectedHistorySession.descent_qr_payload && (
+                            <PrototypeQrCard
+                              title="QR Code Turun"
+                              subtitle={`Status: ${selectedHistorySession.final_status}`}
+                              payloadJson={selectedHistorySession.descent_qr_payload}
+                              digest={selectedHistorySession.descent_qr_digest ?? ''}
+                              uniqueCode={selectedHistorySession.descent_code}
+                              hikerId={selectedHistorySession.hiker_id ?? hikerUniqueId}
+                              downloadFileName={`huluguard-turun-${selectedHistorySession.hiker_id ?? 'qr'}.png`}
+                              badgeText={`QR TURUN · ${selectedHistorySession.final_status.toUpperCase()}`}
+                              badgeTone={
+                                selectedHistorySession.final_status === 'Review'
+                                  ? 'alert'
+                                  : 'forest'
+                              }
+                            />
+                          )}
                         </div>
-
-                        {selectedHistorySession.descent_qr_payload && (
-                          <PrototypeQrCard
-                            title="QR Code Turun"
-                            subtitle={`Status AI: ${selectedHistorySession.descent_analysis.recommended_status}`}
-                            payloadJson={selectedHistorySession.descent_qr_payload}
-                            digest={selectedHistorySession.descent_qr_digest ?? ''}
-                            hikerId={selectedHistorySession.hiker_id ?? hikerUniqueId}
-                            downloadFileName={`huluguard-turun-${selectedHistorySession.hiker_id ?? 'qr'}.png`}
-                            badgeText={`QR TURUN · ${selectedHistorySession.final_status.toUpperCase()}`}
-                            badgeTone={
-                              selectedHistorySession.final_status === 'Review'
-                                ? 'alert'
-                                : 'forest'
-                            }
-                          />
-                        )}
-                      </div>
-                    )}
+                      );
+                    })()}
                   </div>
+                </div>
+              ) : visibleHistorySessions.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-[#DCE3D6] bg-white p-6 text-center space-y-3">
+                  <p className="text-sm font-bold text-[#1B3B2B]">Belum ada riwayat pendakian</p>
+                  <p className="text-xs text-[#5C6F63]">
+                    Mulai dokumentasi sebelum mendaki untuk mendapatkan QR Check-in &amp; melacak sampahmu.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={startNewDocumentation}
+                    className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-2xl bg-[#1B3B2B] px-4 text-xs font-bold text-[#F8F9F5]"
+                  >
+                    <Camera className="h-4 w-4" aria-hidden="true" />
+                    <span>Mulai Dokumentasi</span>
+                  </button>
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {allSessions.map((session) => {
+                  {visibleHistorySessions.map((session) => {
                     const badge = getStageLabel(session.expedition_stage, session.final_status);
                     return (
                       <button
@@ -1406,7 +1912,8 @@ export function HikerWorkspace({
                             )}
                           </div>
                           <p className="text-[11px] text-[#5C6F63]">
-                            {session.hiker_id ?? session.group_name} · Jalur {session.trail_name} ·{' '}
+                            {session.checkin_code ?? session.hiker_id ?? session.group_name} · Jalur{' '}
+                            {session.trail_name} ·{' '}
                             {session.expected_waste_list.reduce((s, x) => s + x.quantity, 0)} item
                           </p>
                           <div className="flex flex-wrap items-center gap-2">
@@ -1430,70 +1937,159 @@ export function HikerWorkspace({
             </div>
           )}
 
-          {/* ================= TAB 3: BADGE ================= */}
-          {activeTab === 'badge' && (
+          {/* ================= TAB 3: PENGATURAN ================= */}
+          {activeTab === 'pengaturan' && (
             <div className="space-y-4">
               <div>
-                <h1 className="text-lg font-bold text-[#1B3B2B]">Koleksi Badge Pendaki</h1>
+                <h1 className="text-lg font-bold text-[#1B3B2B]">Pengaturan Akun</h1>
                 <p className="text-xs text-[#5C6F63]">
-                  Penghargaan kontribusi pendakian bebas sampah &amp; aksi Plus-One
+                  Ubah nama akun, lengkapi data diri pendaki, dan kelola data riwayat
                 </p>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                {[
-                  {
-                    title: 'Langkah awal',
-                    desc: 'Selesaikan check-in pendakian pertama',
-                    earned: true,
-                    icon: Footprints,
-                  },
-                  {
-                    title: 'Sahabat alam',
-                    desc: 'Bawa turun minimal 5 kg sampah',
-                    earned: true,
-                    icon: Leaf,
-                  },
-                  {
-                    title: 'Penjaga jalur',
-                    desc: 'Catat 10 pendakian bebas sampah',
-                    earned: true,
-                    icon: Shield,
-                  },
-                  {
-                    title: 'Pahlawan Plus-One',
-                    desc: 'Bawa turun sampah ekstra dari jalur',
-                    earned: hikerLiveSessions.some((s) => s.final_status === 'Plus-One'),
-                    icon: Award,
-                  },
-                ].map((badge) => {
-                  const Icon = badge.icon;
-                  return (
-                    <div
-                      key={badge.title}
-                      className={`rounded-2xl border p-4 ${
-                        badge.earned
-                          ? 'border-[#C8E3A6] bg-white'
-                          : 'border-[#DCE3D6] bg-[#F8F9F5] opacity-70'
-                      }`}
-                    >
-                      <div
-                        className={`mb-2 inline-flex h-10 w-10 items-center justify-center rounded-xl ${
-                          badge.earned
-                            ? 'bg-[#C8E3A6] text-[#1B3B2B]'
-                            : 'bg-[#E8F0E4] text-[#5C6F63]'
-                        }`}
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await onUpdateProfile({
+                    display_name: editDisplayName,
+                    phone: editPhone,
+                    city: editCity,
+                    emergency_contact: editEmergencyContact,
+                  });
+                  setSettingsSavedMsg('Perubahan profil pendaki tersimpan.');
+                  setTimeout(() => setSettingsSavedMsg(null), 2500);
+                }}
+                className="rounded-2xl border border-[#DCE3D6] bg-white p-4 space-y-3"
+              >
+                <p className="text-xs font-bold text-[#1B3B2B]">Identitas &amp; Data Pendaki</p>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-semibold text-[#5C6F63]">
+                    Nama Lengkap / Username
+                  </span>
+                  <input
+                    type="text"
+                    value={editDisplayName}
+                    onChange={(e) => setEditDisplayName(e.target.value)}
+                    className="min-h-[40px] w-full rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] px-3 text-xs text-[#1B3B2B] focus:border-[#1B3B2B] focus:bg-white focus:outline-none"
+                  />
+                </label>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-semibold text-[#5C6F63]">No. HP / WA</span>
+                    <input
+                      type="tel"
+                      value={editPhone}
+                      onChange={(e) => setEditPhone(e.target.value)}
+                      placeholder="0812..."
+                      className="min-h-[40px] w-full rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] px-3 text-xs text-[#1B3B2B] focus:border-[#1B3B2B] focus:bg-white focus:outline-none"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-semibold text-[#5C6F63]">Kota Domisili</span>
+                    <input
+                      type="text"
+                      value={editCity}
+                      onChange={(e) => setEditCity(e.target.value)}
+                      placeholder="Bandung / Jakarta"
+                      className="min-h-[40px] w-full rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] px-3 text-xs text-[#1B3B2B] focus:border-[#1B3B2B] focus:bg-white focus:outline-none"
+                    />
+                  </label>
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-semibold text-[#5C6F63]">
+                    Kontak Darurat Keluarga
+                  </span>
+                  <input
+                    type="text"
+                    value={editEmergencyContact}
+                    onChange={(e) => setEditEmergencyContact(e.target.value)}
+                    placeholder="Nama & nomor keluarga"
+                    className="min-h-[40px] w-full rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] px-3 text-xs text-[#1B3B2B] focus:border-[#1B3B2B] focus:bg-white focus:outline-none"
+                  />
+                </label>
+
+                {settingsSavedMsg && (
+                  <p className="rounded-xl bg-[#E8F0E4] px-3 py-2 text-xs font-semibold text-[#1B3B2B]">
+                    {settingsSavedMsg}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  className="inline-flex min-h-[42px] w-full items-center justify-center rounded-xl bg-[#1B3B2B] px-4 text-xs font-bold text-[#F8F9F5] hover:bg-[#142D20]"
+                >
+                  Simpan Perubahan Profil
+                </button>
+              </form>
+
+              {/* Kelola Data & Foto Selesai */}
+              <div className="rounded-2xl border border-[#DCE3D6] bg-white p-4 space-y-2.5">
+                <p className="text-xs font-bold text-[#1B3B2B]">Kelola Foto Pendakian Selesai</p>
+                <p className="text-[11px] leading-relaxed text-[#5C6F63]">
+                  Hapus lampiran foto dari pendakian yang sudah berstatus Selesai agar ruang perangkat tetap ringan tanpa menghapus catatan riwayat.
+                </p>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const count = await onClearCompletedPhotos();
+                    setSettingsSavedMsg(
+                      count > 0
+                        ? `Berhasil membersihkan foto pada ${count} pendakian selesai.`
+                        : 'Tidak ada foto pendakian selesai yang perlu dibersihkan.'
+                    );
+                    setTimeout(() => setSettingsSavedMsg(null), 2600);
+                  }}
+                  className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] px-3 text-xs font-bold text-[#1B3B2B] hover:bg-[#E8F0E4]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Bersihkan Foto Pendakian Selesai</span>
+                </button>
+              </div>
+
+              {/* Hapus Akun */}
+              <div className="rounded-2xl border border-[#B34232]/25 bg-[#FDF1EF]/70 p-4 space-y-2.5">
+                <p className="text-xs font-bold text-[#B34232]">Hapus Akun Pendaki</p>
+                <p className="text-[11px] text-[#5C6F63]">
+                  Menghapus akun akan menghapus profil serta seluruh riwayat pendakian dari perangkat ini.
+                </p>
+                {!confirmDeleteOpen ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteOpen(true)}
+                    className="inline-flex min-h-[40px] w-full items-center justify-center rounded-xl border border-[#B34232]/35 bg-white px-3 text-xs font-bold text-[#B34232] hover:bg-[#FDF1EF]"
+                  >
+                    Hapus Akun Saya
+                  </button>
+                ) : (
+                  <div className="space-y-2 rounded-xl border border-[#B34232]/30 bg-white p-3">
+                    <p className="text-[11px] font-bold text-[#B34232]">
+                      Konfirmasi penghapusan akun permanen untuk {authSession.email}?
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteOpen(false)}
+                        className="min-h-[36px] rounded-lg border border-[#DCE3D6] bg-[#F8F9F5] text-xs font-semibold text-[#1B3B2B]"
                       >
-                        <Icon className="h-5 w-5" aria-hidden="true" />
-                      </div>
-                      <p className="text-sm font-bold text-[#1B3B2B]">{badge.title}</p>
-                      <p className="mt-0.5 text-[11px] text-[#5C6F63]">{badge.desc}</p>
-                      <p className="mt-2 font-mono text-[10px] font-bold text-[#1B3B2B]">
-                        {badge.earned ? 'DIRAIH ✓' : 'TERKUNCI'}
-                      </p>
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isDeletingAccount}
+                        onClick={async () => {
+                          setIsDeletingAccount(true);
+                          await onDeleteAccount();
+                        }}
+                        className="min-h-[36px] rounded-lg bg-[#B34232] text-xs font-bold text-white disabled:opacity-60"
+                      >
+                        {isDeletingAccount ? 'Menghapus...' : 'Ya, Hapus Akun'}
+                      </button>
                     </div>
-                  );
-                })}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1527,27 +2123,41 @@ export function HikerWorkspace({
                     <span className="font-mono font-bold text-[#1B3B2B]">{hikerUniqueId}</span>
                   </div>
                   <div className="rounded-xl bg-[#F8F9F5] p-2.5">
-                    <span className="block text-[10px] text-[#5C6F63]">Koneksi &amp; Offline</span>
+                    <span className="block text-[10px] text-[#5C6F63]">Status Koneksi</span>
                     <span className="inline-flex items-center gap-1 font-semibold text-[#1B3B2B]">
                       {isOnline ? (
                         <Wifi className="h-3 w-3" aria-hidden="true" />
                       ) : (
                         <WifiOff className="h-3 w-3" aria-hidden="true" />
                       )}
-                      <span>{isOnline ? 'Online · Synced' : 'Offline Aman'}</span>
+                      <span>{isOnline ? 'Online · Aktif' : 'Mode Offline Aman'}</span>
                     </span>
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-[#DCE3D6] bg-[#E8F0E4]/60 p-3 text-[11px] text-[#1B3B2B]">
-                  <p className="flex items-center gap-1.5 font-bold">
-                    <HardDriveDownload className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Penyimpanan Persisten Aktif (IndexedDB + localStorage)</span>
-                  </p>
-                  <p className="mt-0.5 text-[#5C6F63]">
-                    Foto check-in, daftar sampah, dan QR Code tetap tersimpan saat browser ditutup atau HP offline di gunung.
-                  </p>
-                </div>
+                {(authSession.phone || authSession.city || authSession.emergency_contact) && (
+                  <div className="space-y-1 border-t border-[#EEF2EB] pt-2.5 text-xs text-[#5C6F63]">
+                    {authSession.phone && (
+                      <p>
+                        HP: <span className="font-semibold text-[#1B3B2B]">{authSession.phone}</span>
+                      </p>
+                    )}
+                    {authSession.city && (
+                      <p>
+                        Domisili:{' '}
+                        <span className="font-semibold text-[#1B3B2B]">{authSession.city}</span>
+                      </p>
+                    )}
+                    {authSession.emergency_contact && (
+                      <p>
+                        Kontak Darurat:{' '}
+                        <span className="font-semibold text-[#1B3B2B]">
+                          {authSession.emergency_contact}
+                        </span>
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* AI Technical Transparency Card */}
@@ -1563,29 +2173,19 @@ export function HikerWorkspace({
                 </p>
               </div>
 
-              <div className="grid grid-cols-1 gap-2">
-                <button
-                  type="button"
-                  onClick={onSwitchToOfficerPortal}
-                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl bg-[#E8F0E4] px-4 py-2 text-xs font-bold text-[#1B3B2B]"
-                >
-                  <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                  <span>Ganti ke Portal Petugas Basecamp</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onLogout}
-                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl border border-[#B34232]/30 bg-[#FDF1EF] px-4 py-2 text-xs font-bold text-[#B34232]"
-                >
-                  <LogOut className="h-4 w-4" aria-hidden="true" />
-                  <span>Keluar dari Sesi Pendaki</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={onLogout}
+                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl border border-[#B34232]/30 bg-[#FDF1EF] px-4 py-2 text-xs font-bold text-[#B34232]"
+              >
+                <LogOut className="h-4 w-4" aria-hidden="true" />
+                <span>Keluar dari Sesi Pendaki</span>
+              </button>
             </div>
           )}
         </div>
 
-        {/* Fixed 4-Tab Bottom Navigation Bar (Exact Reference Design) */}
+        {/* Fixed 4-Tab Bottom Navigation Bar: Dashboard, Riwayat, Pengaturan, Profil */}
         <nav
           aria-label="Navigasi Utama Pendaki"
           className="grid grid-cols-4 border-t border-[#E3E7DE] bg-white/95 px-2 py-2 pb-safe"
@@ -1594,7 +2194,7 @@ export function HikerWorkspace({
             [
               ['dashboard', 'Dashboard', LayoutGrid],
               ['riwayat', 'Riwayat', History],
-              ['badge', 'Badge', Award],
+              ['pengaturan', 'Pengaturan', Settings],
               ['profil', 'Profil', User],
             ] as const
           ).map(([tabKey, label, Icon]) => {

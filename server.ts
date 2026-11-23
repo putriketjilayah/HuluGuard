@@ -1325,6 +1325,39 @@ async function startServer() {
     return { ok: true, mimeType, data: base64Data };
   }
 
+  function parseInlineImageDataUrlList(
+    singleRaw: unknown,
+    arrayRaw: unknown,
+    maxCount = 6
+  ):
+    | { ok: true; images: Array<{ mimeType: string; data: string }> }
+    | { ok: false; message: string } {
+    const candidates: unknown[] = [];
+    if (Array.isArray(arrayRaw)) {
+      for (const item of arrayRaw) {
+        if (typeof item === 'string' && item.trim()) {
+          candidates.push(item);
+        }
+      }
+    }
+    if (candidates.length === 0 && typeof singleRaw === 'string' && singleRaw.trim()) {
+      candidates.push(singleRaw);
+    }
+    if (candidates.length === 0) {
+      return { ok: false, message: 'Minimal satu foto wajib disertakan.' };
+    }
+
+    const images: Array<{ mimeType: string; data: string }> = [];
+    for (const raw of candidates.slice(0, maxCount)) {
+      const parsed = parseInlineImageDataUrl(raw);
+      if (!parsed.ok) {
+        return parsed;
+      }
+      images.push({ mimeType: parsed.mimeType, data: parsed.data });
+    }
+    return { ok: true, images };
+  }
+
   function getConfiguredGeminiClient():
     | { ok: true; ai: GoogleGenAI }
     | { ok: false; status: number; message: string } {
@@ -1382,9 +1415,10 @@ async function startServer() {
           model: step.model,
           contents: params.contents,
           config: {
+            seed: 42,
             ...(step.useLowThinking
               ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-              : {}),
+              : { temperature: 0.1 }),
             responseMimeType: 'application/json',
             responseSchema: params.responseSchema,
           },
@@ -1445,11 +1479,12 @@ async function startServer() {
       clean.includes('wrapper') ||
       clean.includes('bungkus') ||
       clean.includes('sachet') ||
-      clean.includes('makanan')
+      clean.includes('makanan') ||
+      clean.includes('kemasan')
     ) {
       return 'food_wrapper';
     }
-    if (clean === 'metal_can' || clean.includes('can') || clean.includes('kaleng')) {
+    if (clean === 'metal_can' || clean.includes('can') || clean.includes('kaleng') || clean.includes('logam')) {
       return 'metal_can';
     }
     return 'other_waste';
@@ -1457,9 +1492,9 @@ async function startServer() {
 
   app.post('/api/vision/analyze-checkin', async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const parsedImage = parseInlineImageDataUrl(body.imageDataUrl);
-    if (!parsedImage.ok) {
-      res.status(400).json({ ok: false, message: parsedImage.message });
+    const parsedImages = parseInlineImageDataUrlList(body.imageDataUrl, body.imageDataUrls, 6);
+    if (!parsedImages.ok) {
+      res.status(400).json({ ok: false, message: parsedImages.message });
       return;
     }
 
@@ -1474,19 +1509,20 @@ async function startServer() {
       typeof body.mountainName === 'string' ? body.mountainName.trim().slice(0, 100) : '';
 
     const promptText = [
-      'Kamu adalah sistem Computer Vision HuluGuard di pos registrasi pendakian gunung Indonesia.',
-      'Tugasmu menganalisis foto barang bawaan / logistik pendaki saat CHECK-IN sebelum mendaki.',
-      groupName ? `Kelompok: ${groupName}.` : '',
+      'Kamu adalah sistem Computer Vision HuluGuard di pos pendakian gunung Indonesia.',
+      `Tugasmu menganalisis ${parsedImages.images.length} foto barang bawaan / logistik pendaki saat CHECK-IN sebelum mendaki secara konsisten.`,
+      groupName ? `Pendaki: ${groupName}.` : '',
       mountainName ? `Gunung/Jalur: ${mountainName}.` : '',
-      'Aturan pengelompokan WAJIB:',
-      '1. Kelompokkan semua kemasan sekali pakai & potensi sampah yang wajib dibawa turun ke dalam TEPAT 4 kategori berikut:',
-      '   - "plastic_bottle": botol plastik air mineral, minuman isotonik, botol PET sekali pakai.',
-      '   - "food_wrapper": bungkus makanan, mi instan, snack, sachet kopi/minuman, bungkus plastik sekali pakai.',
-      '   - "metal_can": kaleng makanan/minuman (sarden, kornet, susu kaleng, minuman kaleng).',
-      '   - "other_waste": sampah/kemasan sekali pakai lainnya (tisu basah kemasan, tabung gas portabel sekali pakai, baterai, kotak karton makanan/minuman).',
-      '2. Pisahkan seluruh perlengkapan PAKAI ULANG (reusable gear) ke dalam array "excluded_reusable_gear", misalnya: tumbler, botol minum stainless/reusable, kotak makan reusable, alat masak/nesting, sendok/garpu logam, kompor. JANGAN masukkan barang pakai ulang ke daftar sampah wajib turun.',
-      '3. Berikan confidence score realistis (0.0 sampai 1.0) dan visual_notes singkat berbahasa Indonesia untuk setiap item.',
-      '4. Hanya laporkan item yang benar-benar terlihat di foto; jangan mengarang item yang tidak ada.',
+      'Aturan pengelompokan dan penamaan WAJIB (SANGAT KETAT):',
+      '1. Kelompokkan semua kemasan sekali pakai & potensi sampah ke TEPAT 4 kategori berikut:',
+      '   - "plastic_bottle": botol air mineral, botol minuman/isotonik, botol plastik sekali pakai.',
+      '   - "food_wrapper": bungkus makanan, mi instan, snack, sachet minuman, plastik kemasan/alas makanan.',
+      '   - "metal_can": kaleng minuman, kaleng makanan (sarden, kornet), kemasan logam.',
+      '   - "other_waste": wadah styrofoam sekali pakai, sendok/garpu plastik sekali pakai, tisu bekas/tisu basah, tabung gas portabel sekali pakai, baterai, sampah lainnya.',
+      '2. Pisahkan SELURUH perlengkapan PAKAI ULANG (reusable_gear) ke array "excluded_reusable_gear": tumbler, botol minum stainless/reusable, kotak makan reusable, nesting, alat makan berulang pakai, kompor. JANGAN masukkan barang pakai ulang ke daftar sampah wajib turun.',
+      '3. Gunakan nama item Bahasa Indonesia yang ringkas, baku, dan konsisten (misal: "Botol Air Mineral", "Bungkus Mi Instan", "Kaleng Minuman", "Wadah Styrofoam", "Sendok Plastik"). JANGAN mencantumkan estimasi berat (kg/gram).',
+      '4. Jika ada lebih dari satu foto, gabungkan item yang sama ke jumlah total tanpa menduplikasi.',
+      '5. Hanya laporkan item yang benar-benar terlihat di foto; jangan mengarang item yang tidak ada.',
     ]
       .filter(Boolean)
       .join('\n');
@@ -1495,12 +1531,12 @@ async function startServer() {
       const { response, modelUsed } = await generateServerVisionWithRetry(clientCheck.ai, {
         contents: {
           parts: [
-            {
+            ...parsedImages.images.map((img) => ({
               inlineData: {
-                mimeType: parsedImage.mimeType,
-                data: parsedImage.data,
+                mimeType: img.mimeType,
+                data: img.data,
               },
-            },
+            })),
             { text: promptText },
           ],
         },
@@ -1629,19 +1665,22 @@ async function startServer() {
 
   app.post('/api/vision/analyze-descent', async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const parsedDescent = parseInlineImageDataUrl(body.descentImageDataUrl);
-    if (!parsedDescent.ok) {
-      res.status(400).json({ ok: false, message: parsedDescent.message });
+    const parsedDescents = parseInlineImageDataUrlList(
+      body.descentImageDataUrl,
+      body.descentImageDataUrls,
+      6
+    );
+    if (!parsedDescents.ok) {
+      res.status(400).json({ ok: false, message: parsedDescents.message });
       return;
     }
 
-    let parsedCheckin: { mimeType: string; data: string } | null = null;
-    if (typeof body.checkinImageDataUrl === 'string' && body.checkinImageDataUrl.trim()) {
-      const checkRes = parseInlineImageDataUrl(body.checkinImageDataUrl);
-      if (checkRes.ok) {
-        parsedCheckin = { mimeType: checkRes.mimeType, data: checkRes.data };
-      }
-    }
+    const parsedCheckinsRes = parseInlineImageDataUrlList(
+      body.checkinImageDataUrl,
+      body.checkinImageDataUrls,
+      6
+    );
+    const parsedCheckins = parsedCheckinsRes.ok ? parsedCheckinsRes.images : [];
 
     const rawExpectedList = Array.isArray(body.expectedWasteList) ? body.expectedWasteList : [];
     const expectedByCat: Record<WasteCategoryId, number> = {
@@ -1671,38 +1710,29 @@ async function startServer() {
 
     const promptText = [
       'Kamu adalah sistem pencocokan visual sampah pendakian HuluGuard.',
-      parsedCheckin
-        ? 'Gambar 1 adalah FOTO CHECK-IN (barang bawaan saat naik). Gambar 2 adalah FOTO SAMPAH TURUN (DESCENT).'
-        : 'Gambar berikut adalah FOTO SAMPAH TURUN (DESCENT) yang dibawa kelompok pendaki saat turun.',
-      'Daftar Expected Waste List hasil check-in yang sudah dikonfirmasi Ranger:',
+      parsedCheckins.length > 0
+        ? `${parsedCheckins.length} gambar pertama adalah FOTO CHECK-IN (sebelum mendaki). ${parsedDescents.images.length} gambar berikutnya adalah FOTO SAMPAH TURUN (DESCENT).`
+        : `${parsedDescents.images.length} gambar berikut adalah FOTO SAMPAH TURUN (DESCENT) yang dibawa pendaki saat turun.`,
+      'Daftar barang target sampah hasil check-in (Sebelum mendaki):',
       expectedSummaryLines.length > 0
         ? expectedSummaryLines.join('\n')
-        : '(Expected Waste List kosong: setiap sampah yang dibawa turun dihitung sebagai sampah ekstra / Plus-One)',
+        : '(Daftar target kosong: setiap sampah yang dibawa turun dihitung sebagai sampah ekstra / Plus-One)',
       `Total target per kategori: plastic_bottle=${expectedByCat.plastic_bottle}, food_wrapper=${expectedByCat.food_wrapper}, metal_can=${expectedByCat.metal_can}, other_waste=${expectedByCat.other_waste}.`,
       'Instruksi analisis visual:',
-      '1. Hitung jumlah kemasan/sampah pada FOTO DESCENT untuk TEPAT 4 kategori: "plastic_bottle", "food_wrapper", "metal_can", "other_waste".',
+      '1. Hitung jumlah total kemasan/sampah pada seluruh FOTO DESCENT untuk TEPAT 4 kategori: "plastic_bottle" (Botol), "food_wrapper" (Bungkus), "metal_can" (Kaleng), "other_waste" (Sampah seperti styrofoam, sendok plastik sekali pakai, tisu).',
       '2. PENTING: Kemasan bekas pendakian sering kali sudah GEPENG (diremas), TERLIPAT, PENYOK, SOBEK, atau KOTOR/BERLUMPUR. Tetap kenali dengan akurat sebagai item sampah yang sah.',
-      '3. Abaikan perlengkapan pakai ulang (tumbler, kotak makan, alat masak) jika ikut terlihat di foto descent.',
-      '4. Tentukan recommended_status secara objektif:',
-      '   - "Match": semua jumlah kategori descent >= expected tanpa kekurangan dan tanpa sampah ekstra signifikan.',
-      '   - "Review": ada kekurangan jumlah pada salah satu atau lebih kategori (mis. bungkus belum dimakan/masih di tas, rusak parah tidak terbaca, atau tertinggal di jalur).',
-      '   - "Plus-One": seluruh target expected terpenuhi DAN kelompok membawa turun sampah ekstra yang bukan berasal dari daftar check-in (pungutan sampah jalur).',
-      '5. Berikan "ai_explanation" singkat dan jelas dalam Bahasa Indonesia mengenai alasan perbedaan, kondisi kemasan gepeng/kotor, atau sampah ekstra yang ditemukan.',
+      '3. Abaikan perlengkapan pakai ulang (tumbler, kotak makan, nesting, kompor) jika ikut terlihat di foto descent.',
+      '4. Tentukan recommended_status secara objektif ("Match", "Review", atau "Plus-One").',
+      '5. Berikan "ai_explanation" sangat ringkas (maksimal 1 kalimat) tanpa estimasi berat kg.',
     ].join('\n');
 
     const parts: Array<
       { inlineData: { mimeType: string; data: string } } | { text: string }
-    > = [];
-    if (parsedCheckin) {
-      parts.push({ inlineData: parsedCheckin });
-    }
-    parts.push({
-      inlineData: {
-        mimeType: parsedDescent.mimeType,
-        data: parsedDescent.data,
-      },
-    });
-    parts.push({ text: promptText });
+    > = [
+      ...parsedCheckins.map((img) => ({ inlineData: img })),
+      ...parsedDescents.images.map((img) => ({ inlineData: img })),
+      { text: promptText },
+    ];
 
     try {
       const { response, modelUsed } = await generateServerVisionWithRetry(clientCheck.ai, {
@@ -1905,6 +1935,17 @@ async function startServer() {
     const sanitizeText = (val: unknown, maxLen: number): string | null =>
       typeof val === 'string' && val.trim() ? val.trim().slice(0, maxLen) : null;
 
+    const sanitizePhotoArray = (val: unknown): string[] =>
+      Array.isArray(val)
+        ? val
+            .map((u) => sanitizePhoto(u))
+            .filter((u): u is string => u !== null)
+            .slice(0, 6)
+        : [];
+
+    const checkinPhotoUrls = sanitizePhotoArray(body.checkin_photo_urls);
+    const descentPhotoUrls = sanitizePhotoArray(body.descent_photo_urls);
+
     const record: GroupVerificationSession = {
       id,
       hiker_id: sanitizeText(body.hiker_id, 40) ?? undefined,
@@ -1920,8 +1961,12 @@ async function startServer() {
       trail_name:
         typeof body.trail_name === 'string' ? body.trail_name.trim().slice(0, 120) : '',
       expedition_stage: validStage(body.expedition_stage),
-      checkin_photo_url: sanitizePhoto(body.checkin_photo_url),
-      descent_photo_url: sanitizePhoto(body.descent_photo_url),
+      checkin_code: sanitizeText(body.checkin_code, 32) ?? undefined,
+      descent_code: sanitizeText(body.descent_code, 32) ?? undefined,
+      checkin_photo_url: sanitizePhoto(body.checkin_photo_url) ?? checkinPhotoUrls[0] ?? null,
+      checkin_photo_urls: checkinPhotoUrls.length > 0 ? checkinPhotoUrls : undefined,
+      descent_photo_url: sanitizePhoto(body.descent_photo_url) ?? descentPhotoUrls[0] ?? null,
+      descent_photo_urls: descentPhotoUrls.length > 0 ? descentPhotoUrls : undefined,
       checkin_analysis: body.checkin_analysis ?? null,
       expected_waste_list: Array.isArray(body.expected_waste_list) ? body.expected_waste_list : [],
       excluded_reusable_gear: Array.isArray(body.excluded_reusable_gear)

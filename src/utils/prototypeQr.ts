@@ -13,6 +13,7 @@ export interface HikerCheckinQrPayload {
   hiker_name: string;
   mountain_name: string;
   trail_name: string;
+  checkin_code: string;
   total_expected: number;
   category_totals: Record<WasteCategoryId, number>;
   items_summary: Array<{
@@ -30,6 +31,7 @@ export interface HikerDescentQrPayload {
   hiker_name: string;
   mountain_name: string;
   trail_name: string;
+  descent_code: string;
   recommended_status: VerificationStatus;
   comparison_summary: Array<{
     category: WasteCategoryId;
@@ -49,6 +51,23 @@ export function generateHikerUniqueId(): string {
   return `HGR-${randomPart}`;
 }
 
+export function generateUniqueTripCode(prefix: 'HG-NAIK' | 'HG-TURUN', seed: string): string {
+  const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+  let hash = 2166136261;
+  const input = `${prefix}:${seed}`;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  let code = '';
+  let state = hash >>> 0;
+  for (let i = 0; i < 4; i++) {
+    code += alphabet[state % alphabet.length];
+    state = Math.imul(state ^ (i + 17), 2654435761) >>> 0;
+  }
+  return `${prefix}-${code}`;
+}
+
 export function computePrototypeQrDigest(payloadJson: string): string {
   let hash = 2166136261;
   for (let i = 0; i < payloadJson.length; i++) {
@@ -66,8 +85,13 @@ export function buildCheckinQrPayload(params: {
   mountainName: string;
   trailName: string;
   expectedWasteList: ExpectedWasteEntry[];
+  checkinCode?: string;
   issuedAt?: string;
-}): { payloadJson: string; digest: string; parsed: HikerCheckinQrPayload } {
+}): { payloadJson: string; digest: string; uniqueCode: string; parsed: HikerCheckinQrPayload } {
+  const issuedAt = params.issuedAt ?? new Date().toISOString();
+  const uniqueCode =
+    params.checkinCode ||
+    generateUniqueTripCode('HG-NAIK', `${params.sessionId}:${params.hikerId}:${issuedAt}`);
   const totals = sumExpectedByCategory(params.expectedWasteList);
   const totalExpected = params.expectedWasteList.reduce(
     (sum, item) => sum + Math.max(0, Math.round(item.quantity)),
@@ -80,6 +104,7 @@ export function buildCheckinQrPayload(params: {
     hiker_name: params.hikerName.trim() || 'Pendaki HuluGuard',
     mountain_name: params.mountainName,
     trail_name: params.trailName,
+    checkin_code: uniqueCode,
     total_expected: totalExpected,
     category_totals: totals,
     items_summary: params.expectedWasteList.slice(0, 12).map((item) => ({
@@ -87,12 +112,13 @@ export function buildCheckinQrPayload(params: {
       label: item.item_label,
       qty: item.quantity,
     })),
-    issued_at: params.issuedAt ?? new Date().toISOString(),
+    issued_at: issuedAt,
   };
   const payloadJson = JSON.stringify(parsed);
   return {
     payloadJson,
     digest: computePrototypeQrDigest(payloadJson),
+    uniqueCode,
     parsed,
   };
 }
@@ -106,8 +132,13 @@ export function buildDescentQrPayload(params: {
   recommendedStatus: VerificationStatus;
   comparisonRows: DescentComparisonRow[];
   extraCount: number;
+  descentCode?: string;
   issuedAt?: string;
-}): { payloadJson: string; digest: string; parsed: HikerDescentQrPayload } {
+}): { payloadJson: string; digest: string; uniqueCode: string; parsed: HikerDescentQrPayload } {
+  const issuedAt = params.issuedAt ?? new Date().toISOString();
+  const uniqueCode =
+    params.descentCode ||
+    generateUniqueTripCode('HG-TURUN', `${params.sessionId}:${params.hikerId}:${issuedAt}`);
   const parsed: HikerDescentQrPayload = {
     type: 'HULUGUARD_HIKER_DESCENT_V1',
     session_id: params.sessionId,
@@ -115,6 +146,7 @@ export function buildDescentQrPayload(params: {
     hiker_name: params.hikerName.trim() || 'Pendaki HuluGuard',
     mountain_name: params.mountainName,
     trail_name: params.trailName,
+    descent_code: uniqueCode,
     recommended_status: params.recommendedStatus,
     comparison_summary: params.comparisonRows.map((row) => ({
       category: row.category,
@@ -123,12 +155,13 @@ export function buildDescentQrPayload(params: {
       diff: row.difference,
     })),
     extra_count: Math.max(0, Math.round(params.extraCount)),
-    issued_at: params.issuedAt ?? new Date().toISOString(),
+    issued_at: issuedAt,
   };
   const payloadJson = JSON.stringify(parsed);
   return {
     payloadJson,
     digest: computePrototypeQrDigest(payloadJson),
+    uniqueCode,
     parsed,
   };
 }
@@ -142,7 +175,10 @@ export type ParsedHikerQrResult =
 export function parseHikerQrOrLookupInput(rawInput: string): ParsedHikerQrResult {
   const trimmed = rawInput.trim();
   if (!trimmed) {
-    return { ok: false, message: 'Masukkan atau tempel teks QR Code atau ID Pendaki (HGR-...).' };
+    return {
+      ok: false,
+      message: 'Masukkan kode naik/turun (HG-NAIK-..., HG-TURUN-...), ID Pendaki, atau pindai QR.',
+    };
   }
 
   if (trimmed.startsWith('{')) {
@@ -172,9 +208,9 @@ export function parseHikerQrOrLookupInput(rawInput: string): ParsedHikerQrResult
           digest: computePrototypeQrDigest(trimmed),
         };
       }
-      return { ok: false, message: 'Format payload QR HuluGuard tidak dikenali.' };
+      return { ok: false, message: 'Format QR HuluGuard tidak dikenali.' };
     } catch {
-      return { ok: false, message: 'Teks JSON QR Code tidak valid atau terpotong.' };
+      return { ok: false, message: 'Data QR Code tidak valid atau terpotong.' };
     }
   }
 

@@ -6,7 +6,7 @@ import {
   getConfiguredGeminiClient,
   mapGeminiErrorResponse,
   normalizeWasteCategoryServer,
-  parseInlineImageDataUrl,
+  parseInlineImageDataUrlList,
   readJsonBody,
   sendJson,
   type ServerlessReq,
@@ -20,9 +20,9 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
   }
 
   const body = await readJsonBody(req);
-  const parsedImage = parseInlineImageDataUrl(body.imageDataUrl);
-  if (!parsedImage.ok) {
-    sendJson(res, 400, { ok: false, message: parsedImage.message });
+  const parsedImages = parseInlineImageDataUrlList(body.imageDataUrl, body.imageDataUrls, 6);
+  if (!parsedImages.ok) {
+    sendJson(res, 400, { ok: false, message: parsedImages.message });
     return;
   }
 
@@ -37,19 +37,20 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
     typeof body.mountainName === 'string' ? body.mountainName.trim().slice(0, 100) : '';
 
   const promptText = [
-    'Kamu adalah sistem Computer Vision HuluGuard di pos registrasi pendakian gunung Indonesia.',
-    'Tugasmu menganalisis foto barang bawaan / logistik pendaki saat CHECK-IN sebelum mendaki.',
-    groupName ? `Kelompok: ${groupName}.` : '',
+    'Kamu adalah sistem Computer Vision HuluGuard di pos pendakian gunung Indonesia.',
+    `Tugasmu menganalisis ${parsedImages.images.length} foto barang bawaan / logistik pendaki saat CHECK-IN sebelum mendaki secara konsisten.`,
+    groupName ? `Pendaki: ${groupName}.` : '',
     mountainName ? `Gunung/Jalur: ${mountainName}.` : '',
-    'Aturan pengelompokan WAJIB:',
-    '1. Kelompokkan semua kemasan sekali pakai & potensi sampah yang wajib dibawa turun ke dalam TEPAT 4 kategori berikut:',
-    '   - "plastic_bottle": botol plastik air mineral, minuman isotonik, botol PET sekali pakai.',
-    '   - "food_wrapper": bungkus makanan, mi instan, snack, sachet kopi/minuman, bungkus plastik sekali pakai.',
-    '   - "metal_can": kaleng makanan/minuman (sarden, kornet, susu kaleng, minuman kaleng).',
-    '   - "other_waste": sampah/kemasan sekali pakai lainnya (tisu basah kemasan, tabung gas portabel sekali pakai, baterai, kotak karton makanan/minuman).',
-    '2. Pisahkan seluruh perlengkapan PAKAI ULANG (reusable gear) ke dalam array "excluded_reusable_gear", misalnya: tumbler, botol minum stainless/reusable, kotak makan reusable, alat masak/nesting, sendok/garpu logam, kompor. JANGAN masukkan barang pakai ulang ke daftar sampah wajib turun.',
-    '3. Berikan confidence score realistis (0.0 sampai 1.0) dan visual_notes singkat berbahasa Indonesia untuk setiap item.',
-    '4. Hanya laporkan item yang benar-benar terlihat di foto; jangan mengarang item yang tidak ada.',
+    'Aturan pengelompokan dan penamaan WAJIB (SANGAT KETAT):',
+    '1. Kelompokkan semua kemasan sekali pakai & potensi sampah ke TEPAT 4 kategori berikut:',
+    '   - "plastic_bottle": botol air mineral, botol minuman/isotonik, botol plastik sekali pakai.',
+    '   - "food_wrapper": bungkus makanan, mi instan, snack, sachet minuman, plastik kemasan/alas makanan.',
+    '   - "metal_can": kaleng minuman, kaleng makanan (sarden, kornet), kemasan logam.',
+    '   - "other_waste": wadah styrofoam sekali pakai, sendok/garpu plastik sekali pakai, tisu bekas/tisu basah, tabung gas portabel sekali pakai, baterai, sampah lainnya.',
+    '2. Pisahkan SELURUH perlengkapan PAKAI ULANG (reusable_gear) ke array "excluded_reusable_gear": tumbler, botol minum stainless/reusable, kotak makan reusable, nesting, alat makan berulang pakai, kompor. JANGAN masukkan barang pakai ulang ke daftar sampah wajib turun.',
+    '3. Gunakan nama item Bahasa Indonesia yang ringkas, baku, dan konsisten (misal: "Botol Air Mineral", "Bungkus Mi Instan", "Kaleng Minuman", "Wadah Styrofoam", "Sendok Plastik"). JANGAN mencantumkan estimasi berat (kg/gram).',
+    '4. Jika ada lebih dari satu foto, gabungkan item yang sama ke jumlah total tanpa menduplikasi.',
+    '5. Hanya laporkan item yang benar-benar terlihat di foto; jangan mengarang item yang tidak ada.',
   ]
     .filter(Boolean)
     .join('\n');
@@ -58,12 +59,12 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
     const { response, modelUsed } = await generateGeminiVisionWithRetry(clientCheck.ai, {
       contents: {
         parts: [
-          {
+          ...parsedImages.images.map((img) => ({
             inlineData: {
-              mimeType: parsedImage.mimeType,
-              data: parsedImage.data,
+              mimeType: img.mimeType,
+              data: img.data,
             },
-          },
+          })),
           { text: promptText },
         ],
       },

@@ -22,7 +22,7 @@ export type PrototypeRoleView = 'basecamp_mobile' | 'manager_desktop';
 
 export type PrototypeUserRole = 'PENDAKI' | 'PETUGAS';
 
-export type HikerBottomTab = 'dashboard' | 'riwayat' | 'badge' | 'profil';
+export type HikerBottomTab = 'dashboard' | 'riwayat' | 'pengaturan' | 'profil';
 
 export interface PrototypeAuthSession {
   role: PrototypeUserRole;
@@ -30,7 +30,11 @@ export interface PrototypeAuthSession {
   hiker_id?: string;
   display_name: string;
   email: string;
+  phone?: string;
+  city?: string;
+  emergency_contact?: string;
   post_name?: string;
+  notify_discrepancy?: boolean;
   token: string;
   is_demo: boolean;
   logged_in_at: string;
@@ -43,8 +47,25 @@ export interface PrototypeRegisteredUser {
   name: string;
   email: string;
   password: string;
+  phone?: string;
+  city?: string;
+  emergency_contact?: string;
   post_name?: string;
+  notify_discrepancy?: boolean;
   is_demo?: boolean;
+  created_at: string;
+}
+
+export interface PrototypeNotification {
+  id: string;
+  recipient_role: PrototypeUserRole;
+  recipient_email?: string;
+  recipient_hiker_id?: string;
+  session_id?: string;
+  title: string;
+  message: string;
+  tone: 'info' | 'success' | 'warning';
+  read: boolean;
   created_at: string;
 }
 
@@ -111,8 +132,12 @@ export interface GroupVerificationSession {
   mountain_name: string;
   trail_name: string;
   expedition_stage?: ExpeditionLifecycleStage;
+  checkin_code?: string;
+  descent_code?: string;
   checkin_photo_url: string | null;
+  checkin_photo_urls?: string[];
   descent_photo_url: string | null;
+  descent_photo_urls?: string[];
   checkin_analysis: CheckinVisionAnalysis | null;
   expected_waste_list: ExpectedWasteEntry[];
   excluded_reusable_gear: ExcludedReusableGear[];

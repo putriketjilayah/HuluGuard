@@ -17,6 +17,7 @@ export const WASTE_CATEGORIES: WasteCategoryId[] = [
 
 export interface WasteCategoryMeta {
   id: WasteCategoryId;
+  shortLabel: string;
   label: string;
   examples: string;
   chartColor: string;
@@ -25,26 +26,30 @@ export interface WasteCategoryMeta {
 export const WASTE_CATEGORY_META: Record<WasteCategoryId, WasteCategoryMeta> = {
   plastic_bottle: {
     id: 'plastic_bottle',
+    shortLabel: 'Botol',
     label: 'Botol Plastik',
-    examples: 'Botol air mineral, minuman isotonik, botol PET sekali pakai',
+    examples: 'Botol air mineral, minuman isotonik, botol plastik sekali pakai',
     chartColor: '#263F35',
   },
   food_wrapper: {
     id: 'food_wrapper',
-    label: 'Bungkus Makanan / Sachet',
-    examples: 'Mi instan, snack, bungkus kopi/energen sachet, plastik roti',
+    shortLabel: 'Bungkus',
+    label: 'Bungkus Makanan',
+    examples: 'Bungkus makanan, mi instan, sachet, plastik kemasan / alas makanan',
     chartColor: '#8C623D',
   },
   metal_can: {
     id: 'metal_can',
+    shortLabel: 'Kaleng',
     label: 'Kaleng',
-    examples: 'Kaleng sarden, kornet, susu kental manis, minuman kaleng',
+    examples: 'Kaleng minuman, kaleng makanan (sarden/kornet), kemasan logam',
     chartColor: '#607565',
   },
   other_waste: {
     id: 'other_waste',
+    shortLabel: 'Sampah',
     label: 'Sampah Lainnya',
-    examples: 'Tisu basah, baterai, gas canister kecil, kotak karton sekali pakai',
+    examples: 'Wadah styrofoam, sendok/garpu plastik sekali pakai, tisu bekas, sampah lainnya',
     chartColor: '#4A5859',
   },
 };
@@ -59,14 +64,60 @@ export function normalizeCategoryId(raw: string): WasteCategoryId {
     clean.includes('bungkus') ||
     clean.includes('wrapper') ||
     clean.includes('sachet') ||
-    clean.includes('makanan')
+    clean.includes('makanan') ||
+    clean.includes('kemasan')
   ) {
     return 'food_wrapper';
   }
-  if (clean === 'metal_can' || clean.includes('kaleng') || clean.includes('can')) {
+  if (clean === 'metal_can' || clean.includes('kaleng') || clean.includes('can') || clean.includes('logam')) {
     return 'metal_can';
   }
   return 'other_waste';
+}
+
+export function buildDiscrepancyHighlights(params: {
+  recommendedStatus: VerificationStatus;
+  comparisonRows: DescentComparisonRow[];
+  extraItems?: ExtraTrailWasteEntry[];
+}): {
+  headline: string;
+  chips: string[];
+  hasShortfall: boolean;
+} {
+  const shortages = params.comparisonRows
+    .filter((r) => r.difference < 0)
+    .map((r) => `${r.difference} ${WASTE_CATEGORY_META[r.category].label}`);
+  const extrasFromRows = params.comparisonRows
+    .filter((r) => r.difference > 0)
+    .map((r) => `+${r.difference} ${WASTE_CATEGORY_META[r.category].label}`);
+  const extraCount = (params.extraItems ?? []).reduce(
+    (s, x) => s + Math.max(0, Math.round(x.quantity)),
+    0
+  );
+
+  if (shortages.length > 0) {
+    return {
+      headline: `Selisih: ${shortages.join(', ')}`,
+      chips: shortages,
+      hasShortfall: true,
+    };
+  }
+  if (extraCount > 0 || extrasFromRows.length > 0) {
+    const totalPlus =
+      extraCount > 0
+        ? extraCount
+        : params.comparisonRows.reduce((s, r) => s + Math.max(0, r.difference), 0);
+    return {
+      headline: `Sampah Ekstra (+${totalPlus} Item)`,
+      chips: extrasFromRows,
+      hasShortfall: false,
+    };
+  }
+  return {
+    headline: params.recommendedStatus === 'Plus-One' ? 'Sampah Ekstra' : 'Match · Lengkap',
+    chips: [],
+    hasShortfall: false,
+  };
 }
 
 export function sumExpectedByCategory(

@@ -7,6 +7,7 @@ interface PrototypeQrCardProps {
   subtitle: string;
   payloadJson: string;
   digest: string;
+  uniqueCode?: string;
   hikerId: string;
   downloadFileName: string;
   badgeText?: string;
@@ -18,23 +19,27 @@ export function PrototypeQrCard({
   subtitle,
   payloadJson,
   digest,
+  uniqueCode,
   hikerId,
   downloadFileName,
   badgeText,
   badgeTone = 'forest',
 }: PrototypeQrCardProps) {
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copiedPayload, setCopiedPayload] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  const primaryCode = uniqueCode?.trim() || digest;
 
   useEffect(() => {
     let active = true;
     void QRCode.toDataURL(payloadJson, {
       errorCorrectionLevel: 'M',
-      margin: 2,
-      width: 240,
+      margin: 3,
+      width: 256,
       color: {
-        dark: '#1B3B2B',
-        light: '#F8F9F5',
+        dark: '#0F2419',
+        light: '#FFFFFF',
       },
     })
       .then((url) => {
@@ -52,8 +57,19 @@ export function PrototypeQrCard({
     if (typeof navigator === 'undefined' || !navigator.clipboard) return;
     try {
       await navigator.clipboard.writeText(payloadJson);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      setCopiedPayload(true);
+      setTimeout(() => setCopiedPayload(false), 1800);
+    } catch {
+      // Ignore clipboard denial
+    }
+  };
+
+  const handleCopyCode = async () => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard || !primaryCode) return;
+    try {
+      await navigator.clipboard.writeText(primaryCode);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1800);
     } catch {
       // Ignore clipboard denial
     }
@@ -84,18 +100,47 @@ export function PrototypeQrCard({
       </div>
 
       <div className="mt-3 flex flex-col items-center gap-3">
-        <div className="overflow-hidden rounded-2xl border border-[#DCE3D6] bg-white p-2">
+        <div className="overflow-hidden rounded-2xl border border-[#DCE3D6] bg-white p-2.5 shadow-xs">
           {qrDataUrl ? (
             <img
               src={qrDataUrl}
               alt={`${title} untuk ${hikerId}`}
-              className="h-40 w-40 object-contain"
+              className="h-44 w-44 object-contain"
             />
           ) : (
-            <div className="flex h-40 w-40 items-center justify-center text-xs text-[#5C6F63]">
+            <div className="flex h-44 w-44 items-center justify-center text-xs text-[#5C6F63]">
               Membuat QR...
             </div>
           )}
+        </div>
+
+        {/* Kode Unik Manual Prominent Box */}
+        <div className="flex w-full items-center justify-between gap-2 rounded-xl border border-[#1B3B2B]/20 bg-white px-3 py-2">
+          <div className="min-w-0">
+            <span className="block text-[10px] font-medium text-[#5C6F63]">
+              Kode Unik Verifikasi Manual
+            </span>
+            <span className="font-mono text-sm font-extrabold tracking-wide text-[#1B3B2B]">
+              {primaryCode}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleCopyCode()}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#E8F0E4] px-2.5 py-1.5 text-[11px] font-bold text-[#1B3B2B] hover:bg-[#C8E3A6]"
+          >
+            {copiedCode ? (
+              <>
+                <Check className="h-3 w-3" aria-hidden="true" />
+                <span>Disalin</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-3 w-3" aria-hidden="true" />
+                <span>Salin Kode</span>
+              </>
+            )}
+          </button>
         </div>
 
         <div className="w-full space-y-2 text-xs">
@@ -126,7 +171,7 @@ export function PrototypeQrCard({
               onClick={() => void handleCopyPayload()}
               className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-[#DCE3D6] bg-white px-3 py-1.5 text-xs font-semibold text-[#1B3B2B] hover:bg-[#E8F0E4]"
             >
-              {copied ? (
+              {copiedPayload ? (
                 <>
                   <Check className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Tersalin</span>

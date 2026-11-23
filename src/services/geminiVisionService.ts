@@ -51,15 +51,26 @@ export async function loginPrototypeAccount(params: {
 }
 
 export async function analyzeCheckinPhotoWithGemini(params: {
-  imageDataUrl: string;
+  imageDataUrl?: string;
+  imageDataUrls?: string[];
   groupName?: string;
   mountainName?: string;
 }): Promise<{ ok: true; analysis: CheckinVisionAnalysis } | { ok: false; errorMessage: string }> {
   try {
+    const urls =
+      params.imageDataUrls && params.imageDataUrls.length > 0
+        ? params.imageDataUrls
+        : params.imageDataUrl
+        ? [params.imageDataUrl]
+        : [];
     const resp = await fetch('/api/vision/analyze-checkin', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
+      body: JSON.stringify({
+        ...params,
+        imageDataUrl: urls[0] ?? params.imageDataUrl ?? '',
+        imageDataUrls: urls,
+      }),
     });
     const json = (await resp.json().catch(() => null)) as
       | ({ ok: true } & CheckinVisionAnalysis)
@@ -95,17 +106,37 @@ export async function analyzeCheckinPhotoWithGemini(params: {
 }
 
 export async function analyzeDescentPhotoWithGemini(params: {
-  descentImageDataUrl: string;
+  descentImageDataUrl?: string;
+  descentImageDataUrls?: string[];
   checkinImageDataUrl?: string | null;
+  checkinImageDataUrls?: string[];
   expectedWasteList: ExpectedWasteEntry[];
   groupName?: string;
   mountainName?: string;
 }): Promise<{ ok: true; analysis: DescentVisionAnalysis } | { ok: false; errorMessage: string }> {
   try {
+    const descentUrls =
+      params.descentImageDataUrls && params.descentImageDataUrls.length > 0
+        ? params.descentImageDataUrls
+        : params.descentImageDataUrl
+        ? [params.descentImageDataUrl]
+        : [];
+    const checkinUrls =
+      params.checkinImageDataUrls && params.checkinImageDataUrls.length > 0
+        ? params.checkinImageDataUrls
+        : params.checkinImageDataUrl
+        ? [params.checkinImageDataUrl]
+        : [];
     const resp = await fetch('/api/vision/analyze-descent', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
+      body: JSON.stringify({
+        ...params,
+        descentImageDataUrl: descentUrls[0] ?? params.descentImageDataUrl ?? '',
+        descentImageDataUrls: descentUrls,
+        checkinImageDataUrl: checkinUrls[0] ?? params.checkinImageDataUrl ?? null,
+        checkinImageDataUrls: checkinUrls,
+      }),
     });
     const json = (await resp.json().catch(() => null)) as
       | ({ ok: true } & DescentVisionAnalysis)

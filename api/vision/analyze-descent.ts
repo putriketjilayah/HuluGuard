@@ -12,7 +12,7 @@ import {
   getConfiguredGeminiClient,
   mapGeminiErrorResponse,
   normalizeWasteCategoryServer,
-  parseInlineImageDataUrl,
+  parseInlineImageDataUrlList,
   readJsonBody,
   sendJson,
   type ServerlessReq,
@@ -26,19 +26,22 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
   }
 
   const body = await readJsonBody(req);
-  const parsedDescent = parseInlineImageDataUrl(body.descentImageDataUrl);
-  if (!parsedDescent.ok) {
-    sendJson(res, 400, { ok: false, message: parsedDescent.message });
+  const parsedDescents = parseInlineImageDataUrlList(
+    body.descentImageDataUrl,
+    body.descentImageDataUrls,
+    6
+  );
+  if (!parsedDescents.ok) {
+    sendJson(res, 400, { ok: false, message: parsedDescents.message });
     return;
   }
 
-  let parsedCheckin: { mimeType: string; data: string } | null = null;
-  if (typeof body.checkinImageDataUrl === 'string' && body.checkinImageDataUrl.trim()) {
-    const checkRes = parseInlineImageDataUrl(body.checkinImageDataUrl);
-    if (checkRes.ok) {
-      parsedCheckin = { mimeType: checkRes.mimeType, data: checkRes.data };
-    }
-  }
+  const parsedCheckinsRes = parseInlineImageDataUrlList(
+    body.checkinImageDataUrl,
+    body.checkinImageDataUrls,
+    6
+  );
+  const parsedCheckins = parsedCheckinsRes.ok ? parsedCheckinsRes.images : [];
 
   const rawExpectedList = Array.isArray(body.expectedWasteList) ? body.expectedWasteList : [];
   const expectedByCat: Record<WasteCategoryId, number> = {
@@ -68,33 +71,27 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
 
   const promptText = [
     'Kamu adalah sistem pencocokan visual sampah pendakian HuluGuard.',
-    parsedCheckin
-      ? 'Gambar 1 adalah FOTO CHECK-IN (barang bawaan saat naik). Gambar 2 adalah FOTO SAMPAH TURUN (DESCENT).'
-      : 'Gambar berikut adalah FOTO SAMPAH TURUN (DESCENT) yang dibawa kelompok pendaki saat turun.',
-    'Daftar Expected Waste List hasil check-in yang sudah dikonfirmasi Ranger:',
+    parsedCheckins.length > 0
+      ? `${parsedCheckins.length} gambar pertama adalah FOTO CHECK-IN (sebelum mendaki). ${parsedDescents.images.length} gambar berikutnya adalah FOTO SAMPAH TURUN (DESCENT).`
+      : `${parsedDescents.images.length} gambar berikut adalah FOTO SAMPAH TURUN (DESCENT) yang dibawa pendaki saat turun.`,
+    'Daftar barang target sampah hasil check-in (Sebelum mendaki):',
     expectedSummaryLines.length > 0
       ? expectedSummaryLines.join('\n')
-      : '(Expected Waste List kosong: setiap sampah yang dibawa turun dihitung sebagai sampah ekstra / Plus-One)',
+      : '(Daftar target kosong: setiap sampah yang dibawa turun dihitung sebagai sampah ekstra / Plus-One)',
     `Total target per kategori: plastic_bottle=${expectedByCat.plastic_bottle}, food_wrapper=${expectedByCat.food_wrapper}, metal_can=${expectedByCat.metal_can}, other_waste=${expectedByCat.other_waste}.`,
     'Instruksi analisis visual:',
-    '1. Hitung jumlah kemasan/sampah pada FOTO DESCENT untuk TEPAT 4 kategori: "plastic_bottle", "food_wrapper", "metal_can", "other_waste".',
+    '1. Hitung jumlah total kemasan/sampah pada seluruh FOTO DESCENT untuk TEPAT 4 kategori: "plastic_bottle" (Botol), "food_wrapper" (Bungkus), "metal_can" (Kaleng), "other_waste" (Sampah seperti styrofoam, sendok plastik sekali pakai, tisu).',
     '2. PENTING: Kemasan bekas pendakian sering kali sudah GEPENG (diremas), TERLIPAT, PENYOK, SOBEK, atau KOTOR/BERLUMPUR. Tetap kenali dengan akurat sebagai item sampah yang sah.',
-    '3. Abaikan perlengkapan pakai ulang (tumbler, kotak makan, alat masak) jika ikut terlihat di foto descent.',
+    '3. Abaikan perlengkapan pakai ulang (tumbler, kotak makan, nesting, kompor) jika ikut terlihat di foto descent.',
     '4. Tentukan recommended_status secara objektif ("Match", "Review", atau "Plus-One").',
-    '5. Berikan "ai_explanation" singkat dan jelas dalam Bahasa Indonesia.',
+    '5. Berikan "ai_explanation" sangat ringkas (maksimal 1 kalimat) tanpa estimasi berat kg.',
   ].join('\n');
 
-  const parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [];
-  if (parsedCheckin) {
-    parts.push({ inlineData: parsedCheckin });
-  }
-  parts.push({
-    inlineData: {
-      mimeType: parsedDescent.mimeType,
-      data: parsedDescent.data,
-    },
-  });
-  parts.push({ text: promptText });
+  const parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [
+    ...parsedCheckins.map((img) => ({ inlineData: img })),
+    ...parsedDescents.images.map((img) => ({ inlineData: img })),
+    { text: promptText },
+  ];
 
   try {
     const { response, modelUsed } = await generateGeminiVisionWithRetry(clientCheck.ai, {

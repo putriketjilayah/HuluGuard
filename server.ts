@@ -1,3 +1,4 @@
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
@@ -13,6 +14,17 @@ import type {
   TrailOperationalStatus,
   TrailRegistry,
 } from './src/types/huluguard.ts';
+import type {
+  DescentComparisonRow,
+  ExcludedReusableGear,
+  ExpectedWasteEntry,
+  ExtraTrailWasteEntry,
+  GroupVerificationSession,
+  PrototypeAuthSession,
+  PrototypeUserRole,
+  VerificationStatus,
+  WasteCategoryId,
+} from './src/types/prototype.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -99,6 +111,7 @@ interface PersistedServerStore {
   catalogOverrides: Record<string, TrailStatusOverride>;
   catalogExtraMountains: MountainRegistry[];
   catalogAudits: MountainCatalogAuditEntry[];
+  prototypeSessions: GroupVerificationSession[];
 }
 
 interface OfficerTokenEntry {
@@ -162,6 +175,7 @@ function loadStoreFromDisk(): PersistedServerStore {
     catalogOverrides: {},
     catalogExtraMountains: [],
     catalogAudits: [],
+    prototypeSessions: [],
   };
 
   try {
@@ -189,6 +203,7 @@ function loadStoreFromDisk(): PersistedServerStore {
         ? parsed.catalogExtraMountains
         : [],
       catalogAudits: Array.isArray(parsed.catalogAudits) ? parsed.catalogAudits : [],
+      prototypeSessions: Array.isArray(parsed.prototypeSessions) ? parsed.prototypeSessions : [],
     };
   } catch {
     return empty;
@@ -511,7 +526,7 @@ async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
   const isProduction = process.env.NODE_ENV === 'production';
 
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (err instanceof SyntaxError && 'body' in err) {
@@ -1269,6 +1284,719 @@ async function startServer() {
       generated_at: new Date().toISOString(),
       mountains: Array.from(byMountain.values()),
     });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Gemini Multimodal Vision API Proxy (Semifinal Prototype)
+  // ---------------------------------------------------------------------------
+  const GEMINI_VISION_MODEL = 'gemini-4-hydrogen';
+  const WASTE_CAT_ORDER: WasteCategoryId[] = [
+    'plastic_bottle',
+    'food_wrapper',
+    'metal_can',
+    'other_waste',
+  ];
+
+  function parseInlineImageDataUrl(
+    rawUrl: unknown
+  ): { ok: true; mimeType: string; data: string } | { ok: false; message: string } {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+      return { ok: false, message: 'Data gambar wajib disertakan.' };
+    }
+    const match = rawUrl
+      .trim()
+      .match(/^data:(image\/(?:jpeg|jpg|png|webp|heic|heif));base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!match) {
+      return {
+        ok: false,
+        message: 'Format gambar harus berupa data URL JPEG, PNG, WEBP, atau HEIC yang valid.',
+      };
+    }
+    const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const base64Data = match[2].replace(/\s+/g, '');
+    const approxBytes = Math.floor((base64Data.length * 3) / 4);
+    if (approxBytes < 32 || approxBytes > 10 * 1024 * 1024) {
+      return {
+        ok: false,
+        message: 'Ukuran gambar harus antara 32 byte hingga 10 MB.',
+      };
+    }
+    return { ok: true, mimeType, data: base64Data };
+  }
+
+  function getConfiguredGeminiClient():
+    | { ok: true; ai: GoogleGenAI }
+    | { ok: false; status: number; message: string } {
+    const apiKey = process.env.GEMINI_API_KEY?.trim() ?? '';
+    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      return {
+        ok: false,
+        status: 503,
+        message:
+          'GEMINI_API_KEY belum terpasang di Settings > Secrets pada AI Studio. Silakan konfigurasikan kunci API terlebih dahulu.',
+      };
+    }
+    return {
+      ok: true,
+      ai: new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      }),
+    };
+  }
+
+  function mapGeminiErrorResponse(err: unknown): { status: number; message: string } {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(msg)) {
+      return {
+        status: 403,
+        message:
+          'Akses Gemini API ditolak atau kunci API tidak valid. Periksa kembali konfigurasi API key di Settings > Secrets.',
+      };
+    }
+    if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+      return {
+        status: 429,
+        message:
+          'Kuota permintaan Gemini Vision API sedang penuh sementara. Coba lagi beberapa saat atau periksa kuota API key.',
+      };
+    }
+    if (/404|NOT_FOUND/i.test(msg)) {
+      return {
+        status: 502,
+        message: `Model ${GEMINI_VISION_MODEL} tidak ditemukan atau sedang tidak tersedia.`,
+      };
+    }
+    return {
+      status: 502,
+      message: `Gagal memproses gambar melalui Gemini Vision API: ${msg.slice(0, 180)}`,
+    };
+  }
+
+  function normalizeWasteCategoryServer(raw: string): WasteCategoryId {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'plastic_bottle' || clean.includes('bottle') || clean.includes('botol')) {
+      return 'plastic_bottle';
+    }
+    if (
+      clean === 'food_wrapper' ||
+      clean.includes('wrapper') ||
+      clean.includes('bungkus') ||
+      clean.includes('sachet') ||
+      clean.includes('makanan')
+    ) {
+      return 'food_wrapper';
+    }
+    if (clean === 'metal_can' || clean.includes('can') || clean.includes('kaleng')) {
+      return 'metal_can';
+    }
+    return 'other_waste';
+  }
+
+  app.post('/api/vision/analyze-checkin', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const parsedImage = parseInlineImageDataUrl(body.imageDataUrl);
+    if (!parsedImage.ok) {
+      res.status(400).json({ ok: false, message: parsedImage.message });
+      return;
+    }
+
+    const clientCheck = getConfiguredGeminiClient();
+    if (!clientCheck.ok) {
+      res.status(clientCheck.status).json({ ok: false, message: clientCheck.message });
+      return;
+    }
+
+    const groupName = typeof body.groupName === 'string' ? body.groupName.trim().slice(0, 100) : '';
+    const mountainName =
+      typeof body.mountainName === 'string' ? body.mountainName.trim().slice(0, 100) : '';
+
+    const promptText = [
+      'Kamu adalah sistem Computer Vision HuluGuard di pos registrasi pendakian gunung Indonesia.',
+      'Tugasmu menganalisis foto barang bawaan / logistik pendaki saat CHECK-IN sebelum mendaki.',
+      groupName ? `Kelompok: ${groupName}.` : '',
+      mountainName ? `Gunung/Jalur: ${mountainName}.` : '',
+      'Aturan pengelompokan WAJIB:',
+      '1. Kelompokkan semua kemasan sekali pakai & potensi sampah yang wajib dibawa turun ke dalam TEPAT 4 kategori berikut:',
+      '   - "plastic_bottle": botol plastik air mineral, minuman isotonik, botol PET sekali pakai.',
+      '   - "food_wrapper": bungkus makanan, mi instan, snack, sachet kopi/minuman, bungkus plastik sekali pakai.',
+      '   - "metal_can": kaleng makanan/minuman (sarden, kornet, susu kaleng, minuman kaleng).',
+      '   - "other_waste": sampah/kemasan sekali pakai lainnya (tisu basah kemasan, tabung gas portabel sekali pakai, baterai, kotak karton makanan/minuman).',
+      '2. Pisahkan seluruh perlengkapan PAKAI ULANG (reusable gear) ke dalam array "excluded_reusable_gear", misalnya: tumbler, botol minum stainless/reusable, kotak makan reusable, alat masak/nesting, sendok/garpu logam, kompor. JANGAN masukkan barang pakai ulang ke daftar sampah wajib turun.',
+      '3. Berikan confidence score realistis (0.0 sampai 1.0) dan visual_notes singkat berbahasa Indonesia untuk setiap item.',
+      '4. Hanya laporkan item yang benar-benar terlihat di foto; jangan mengarang item yang tidak ada.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      const response = await clientCheck.ai.models.generateContent({
+        model: GEMINI_VISION_MODEL,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: parsedImage.mimeType,
+                data: parsedImage.data,
+              },
+            },
+            { text: promptText },
+          ],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              detected_waste_items: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    category: {
+                      type: Type.STRING,
+                      description:
+                        'Must be one of: plastic_bottle, food_wrapper, metal_can, other_waste',
+                    },
+                    item_label: {
+                      type: Type.STRING,
+                      description: 'Indonesian label for the item (e.g. Botol Air Mineral 600ml)',
+                    },
+                    quantity: {
+                      type: Type.INTEGER,
+                      description: 'Count of items visible (>= 1)',
+                    },
+                    confidence: {
+                      type: Type.NUMBER,
+                      description: 'Confidence score between 0.0 and 1.0',
+                    },
+                    visual_notes: {
+                      type: Type.STRING,
+                      description: 'Short Indonesian note describing location/appearance',
+                    },
+                  },
+                  required: ['category', 'item_label', 'quantity', 'confidence', 'visual_notes'],
+                },
+              },
+              excluded_reusable_gear: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    item_name: {
+                      type: Type.STRING,
+                      description: 'Indonesian name of reusable equipment (e.g. Tumbler Stainless)',
+                    },
+                    quantity: {
+                      type: Type.INTEGER,
+                    },
+                    confidence: {
+                      type: Type.NUMBER,
+                    },
+                    reason: {
+                      type: Type.STRING,
+                      description: 'Reason excluded as reusable gear',
+                    },
+                  },
+                  required: ['item_name', 'quantity', 'confidence', 'reason'],
+                },
+              },
+              scene_summary: {
+                type: Type.STRING,
+                description:
+                  'Brief Indonesian summary of lighting condition and total logistics visibility',
+              },
+            },
+            required: ['detected_waste_items', 'excluded_reusable_gear', 'scene_summary'],
+          },
+        },
+      });
+
+      const rawJson = (response.text ?? '{}').trim();
+      const parsed = JSON.parse(rawJson) as {
+        detected_waste_items?: Array<Record<string, unknown>>;
+        excluded_reusable_gear?: Array<Record<string, unknown>>;
+        scene_summary?: unknown;
+      };
+
+      const expectedWasteList: ExpectedWasteEntry[] = (parsed.detected_waste_items ?? [])
+        .map((row): ExpectedWasteEntry | null => {
+          const qty = Math.max(0, Math.round(Number(row.quantity) || 0));
+          if (qty <= 0) return null;
+          const conf = Math.min(1, Math.max(0, Number(row.confidence) || 0.85));
+          return {
+            id: String(crypto.randomUUID()),
+            category: normalizeWasteCategoryServer(String(row.category ?? 'other_waste')),
+            item_label: String(row.item_label ?? 'Kemasan Sekali Pakai').trim().slice(0, 120),
+            quantity: qty,
+            confidence: Math.round(conf * 100) / 100,
+            visual_notes: String(row.visual_notes ?? '').trim().slice(0, 220),
+          };
+        })
+        .filter((x): x is ExpectedWasteEntry => x !== null);
+
+      const excludedGear: ExcludedReusableGear[] = (parsed.excluded_reusable_gear ?? [])
+        .map((row): ExcludedReusableGear | null => {
+          const qty = Math.max(0, Math.round(Number(row.quantity) || 0));
+          if (qty <= 0) return null;
+          const conf = Math.min(1, Math.max(0, Number(row.confidence) || 0.85));
+          return {
+            id: String(crypto.randomUUID()),
+            item_name: String(row.item_name ?? 'Perlengkapan Pakai Ulang').trim().slice(0, 120),
+            quantity: qty,
+            confidence: Math.round(conf * 100) / 100,
+            reason: String(row.reason ?? 'Perlengkapan pakai ulang (bukan sampah).')
+              .trim()
+              .slice(0, 220),
+          };
+        })
+        .filter((x): x is ExcludedReusableGear => x !== null);
+
+      res.json({
+        ok: true,
+        engine: 'Gemini Multimodal Vision (gemini-4-hydrogen)',
+        analyzed_at: new Date().toISOString(),
+        expected_waste_list: expectedWasteList,
+        excluded_reusable_gear: excludedGear,
+        scene_summary:
+          typeof parsed.scene_summary === 'string' && parsed.scene_summary.trim()
+            ? parsed.scene_summary.trim()
+            : 'Analisis logistik check-in selesai diproses oleh Gemini Vision.',
+      });
+    } catch (err) {
+      const mapped = mapGeminiErrorResponse(err);
+      res.status(mapped.status).json({ ok: false, message: mapped.message });
+    }
+  });
+
+  app.post('/api/vision/analyze-descent', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const parsedDescent = parseInlineImageDataUrl(body.descentImageDataUrl);
+    if (!parsedDescent.ok) {
+      res.status(400).json({ ok: false, message: parsedDescent.message });
+      return;
+    }
+
+    let parsedCheckin: { mimeType: string; data: string } | null = null;
+    if (typeof body.checkinImageDataUrl === 'string' && body.checkinImageDataUrl.trim()) {
+      const checkRes = parseInlineImageDataUrl(body.checkinImageDataUrl);
+      if (checkRes.ok) {
+        parsedCheckin = { mimeType: checkRes.mimeType, data: checkRes.data };
+      }
+    }
+
+    const rawExpectedList = Array.isArray(body.expectedWasteList) ? body.expectedWasteList : [];
+    const expectedByCat: Record<WasteCategoryId, number> = {
+      plastic_bottle: 0,
+      food_wrapper: 0,
+      metal_can: 0,
+      other_waste: 0,
+    };
+    const expectedSummaryLines: string[] = [];
+    for (const item of rawExpectedList) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const cat = normalizeWasteCategoryServer(String(obj.category ?? 'other_waste'));
+      const qty = Math.max(0, Math.round(Number(obj.quantity) || 0));
+      const label = typeof obj.item_label === 'string' ? obj.item_label.trim() : cat;
+      if (qty > 0) {
+        expectedByCat[cat] += qty;
+        expectedSummaryLines.push(`- [${cat}] ${label}: ${qty}`);
+      }
+    }
+
+    const clientCheck = getConfiguredGeminiClient();
+    if (!clientCheck.ok) {
+      res.status(clientCheck.status).json({ ok: false, message: clientCheck.message });
+      return;
+    }
+
+    const promptText = [
+      'Kamu adalah sistem pencocokan visual sampah pendakian HuluGuard.',
+      parsedCheckin
+        ? 'Gambar 1 adalah FOTO CHECK-IN (barang bawaan saat naik). Gambar 2 adalah FOTO SAMPAH TURUN (DESCENT).'
+        : 'Gambar berikut adalah FOTO SAMPAH TURUN (DESCENT) yang dibawa kelompok pendaki saat turun.',
+      'Daftar Expected Waste List hasil check-in yang sudah dikonfirmasi Ranger:',
+      expectedSummaryLines.length > 0
+        ? expectedSummaryLines.join('\n')
+        : '(Expected Waste List kosong: setiap sampah yang dibawa turun dihitung sebagai sampah ekstra / Plus-One)',
+      `Total target per kategori: plastic_bottle=${expectedByCat.plastic_bottle}, food_wrapper=${expectedByCat.food_wrapper}, metal_can=${expectedByCat.metal_can}, other_waste=${expectedByCat.other_waste}.`,
+      'Instruksi analisis visual:',
+      '1. Hitung jumlah kemasan/sampah pada FOTO DESCENT untuk TEPAT 4 kategori: "plastic_bottle", "food_wrapper", "metal_can", "other_waste".',
+      '2. PENTING: Kemasan bekas pendakian sering kali sudah GEPENG (diremas), TERLIPAT, PENYOK, SOBEK, atau KOTOR/BERLUMPUR. Tetap kenali dengan akurat sebagai item sampah yang sah.',
+      '3. Abaikan perlengkapan pakai ulang (tumbler, kotak makan, alat masak) jika ikut terlihat di foto descent.',
+      '4. Tentukan recommended_status secara objektif:',
+      '   - "Match": semua jumlah kategori descent >= expected tanpa kekurangan dan tanpa sampah ekstra signifikan.',
+      '   - "Review": ada kekurangan jumlah pada salah satu atau lebih kategori (mis. bungkus belum dimakan/masih di tas, rusak parah tidak terbaca, atau tertinggal di jalur).',
+      '   - "Plus-One": seluruh target expected terpenuhi DAN kelompok membawa turun sampah ekstra yang bukan berasal dari daftar check-in (pungutan sampah jalur).',
+      '5. Berikan "ai_explanation" singkat dan jelas dalam Bahasa Indonesia mengenai alasan perbedaan, kondisi kemasan gepeng/kotor, atau sampah ekstra yang ditemukan.',
+    ].join('\n');
+
+    const parts: Array<
+      { inlineData: { mimeType: string; data: string } } | { text: string }
+    > = [];
+    if (parsedCheckin) {
+      parts.push({ inlineData: parsedCheckin });
+    }
+    parts.push({
+      inlineData: {
+        mimeType: parsedDescent.mimeType,
+        data: parsedDescent.data,
+      },
+    });
+    parts.push({ text: promptText });
+
+    try {
+      const response = await clientCheck.ai.models.generateContent({
+        model: GEMINI_VISION_MODEL,
+        contents: { parts },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              recommended_status: {
+                type: Type.STRING,
+                description: 'Exactly one of: Match, Review, Plus-One',
+              },
+              category_counts: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    category: { type: Type.STRING },
+                    descent_detected_qty: { type: Type.INTEGER },
+                    confidence: { type: Type.NUMBER },
+                    condition_notes: {
+                      type: Type.STRING,
+                      description:
+                        'Indonesian visual note (e.g., gepeng/terlipat/kotor/utuh)',
+                    },
+                  },
+                  required: ['category', 'descent_detected_qty', 'confidence', 'condition_notes'],
+                },
+              },
+              extra_items_found: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    category: { type: Type.STRING },
+                    item_label: { type: Type.STRING },
+                    quantity: { type: Type.INTEGER },
+                    notes: { type: Type.STRING },
+                  },
+                  required: ['category', 'item_label', 'quantity', 'notes'],
+                },
+              },
+              ai_explanation: {
+                type: Type.STRING,
+                description: 'Concise Indonesian explanation for Ranger human-in-the-loop panel',
+              },
+              lighting_or_damage_flags: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+            required: [
+              'recommended_status',
+              'category_counts',
+              'extra_items_found',
+              'ai_explanation',
+              'lighting_or_damage_flags',
+            ],
+          },
+        },
+      });
+
+      const rawJson = (response.text ?? '{}').trim();
+      const parsed = JSON.parse(rawJson) as {
+        recommended_status?: string;
+        category_counts?: Array<Record<string, unknown>>;
+        extra_items_found?: Array<Record<string, unknown>>;
+        ai_explanation?: unknown;
+        lighting_or_damage_flags?: unknown[];
+      };
+
+      const detectedMap = new Map<
+        WasteCategoryId,
+        { qty: number; confidence: number; notes: string }
+      >();
+      for (const row of parsed.category_counts ?? []) {
+        const cat = normalizeWasteCategoryServer(String(row.category ?? 'other_waste'));
+        const prev = detectedMap.get(cat);
+        const qty = Math.max(0, Math.round(Number(row.descent_detected_qty) || 0));
+        const conf = Math.min(1, Math.max(0, Number(row.confidence) || 0.85));
+        const notes = String(row.condition_notes ?? '').trim().slice(0, 220);
+        detectedMap.set(cat, {
+          qty: (prev?.qty ?? 0) + qty,
+          confidence: prev ? Math.min(prev.confidence, conf) : conf,
+          notes: prev && prev.notes ? `${prev.notes}; ${notes}` : notes,
+        });
+      }
+
+      let shortfallTotal = 0;
+      let extraTotalFromDiff = 0;
+      const comparisonRows: DescentComparisonRow[] = WASTE_CAT_ORDER.map((category) => {
+        const expected_qty = expectedByCat[category];
+        const det = detectedMap.get(category);
+        const descent_detected_qty = det?.qty ?? 0;
+        const difference = descent_detected_qty - expected_qty;
+        if (difference < 0) shortfallTotal += Math.abs(difference);
+        if (difference > 0) extraTotalFromDiff += difference;
+        return {
+          category,
+          expected_qty,
+          descent_detected_qty,
+          difference,
+          confidence: det ? Math.round(det.confidence * 100) / 100 : 0.9,
+          condition_notes:
+            det?.notes ||
+            (expected_qty === 0 && descent_detected_qty === 0
+              ? 'Tidak ada item pada kategori ini.'
+              : 'Terverifikasi visual.'),
+        };
+      });
+
+      const extraItemsFound: ExtraTrailWasteEntry[] = (parsed.extra_items_found ?? [])
+        .map((row): ExtraTrailWasteEntry | null => {
+          const qty = Math.max(0, Math.round(Number(row.quantity) || 0));
+          if (qty <= 0) return null;
+          return {
+            id: String(crypto.randomUUID()),
+            category: normalizeWasteCategoryServer(String(row.category ?? 'other_waste')),
+            item_label: String(row.item_label ?? 'Sampah Jalur Ekstra').trim().slice(0, 120),
+            quantity: qty,
+            notes: String(row.notes ?? '').trim().slice(0, 220),
+          };
+        })
+        .filter((x): x is ExtraTrailWasteEntry => x !== null);
+
+      const extraCount = extraItemsFound.reduce((s, x) => s + x.quantity, 0);
+      let recommendedStatus: VerificationStatus = 'Match';
+      const rawRec = String(parsed.recommended_status ?? '').trim();
+      if (shortfallTotal > 0 || rawRec === 'Review') {
+        recommendedStatus = shortfallTotal > 0 ? 'Review' : rawRec === 'Review' ? 'Review' : 'Match';
+      } else if (extraTotalFromDiff > 0 || extraCount > 0 || rawRec === 'Plus-One') {
+        recommendedStatus = 'Plus-One';
+      }
+
+      const flags = Array.isArray(parsed.lighting_or_damage_flags)
+        ? parsed.lighting_or_damage_flags
+            .map((f) => String(f ?? '').trim())
+            .filter(Boolean)
+            .slice(0, 8)
+        : [];
+
+      res.json({
+        ok: true,
+        engine: 'Gemini Multimodal Vision (gemini-4-hydrogen)',
+        analyzed_at: new Date().toISOString(),
+        recommended_status: recommendedStatus,
+        comparison_rows: comparisonRows,
+        extra_items_found: extraItemsFound,
+        ai_explanation:
+          typeof parsed.ai_explanation === 'string' && parsed.ai_explanation.trim()
+            ? parsed.ai_explanation.trim()
+            : 'Perbandingan visual selesai oleh Gemini Multimodal Vision.',
+        lighting_or_damage_flags: flags,
+      });
+    } catch (err) {
+      const mapped = mapGeminiErrorResponse(err);
+      res.status(mapped.status).json({ ok: false, message: mapped.message });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Semifinal Prototype Session History Persistence
+  // ---------------------------------------------------------------------------
+  app.get('/api/prototype/sessions', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      sessions: persistedStore.prototypeSessions.slice().reverse(),
+    });
+  });
+
+  app.post('/api/prototype/sessions', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Partial<GroupVerificationSession>;
+    const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : crypto.randomUUID();
+    const groupName =
+      typeof body.group_name === 'string' ? body.group_name.trim().slice(0, 120) : '';
+    if (!groupName) {
+      res.status(400).json({ ok: false, message: 'Nama kelompok pendaki wajib diisi.' });
+      return;
+    }
+
+    const validStatus = (val: unknown): VerificationStatus =>
+      val === 'Review' || val === 'Plus-One' ? val : 'Match';
+
+    const sanitizePhoto = (url: unknown): string | null => {
+      if (typeof url !== 'string' || !url.startsWith('data:image/')) return null;
+      return url.length <= 2_500_000 ? url : null;
+    };
+
+    const validStage = (val: unknown) => {
+      if (
+        val === 'DRAFT_CHECKIN' ||
+        val === 'QR_CHECKIN_ISSUED' ||
+        val === 'ACTIVE_HIKING' ||
+        val === 'DESCENT_ANALYZED' ||
+        val === 'CLEARED'
+      ) {
+        return val;
+      }
+      return 'CLEARED';
+    };
+
+    const sanitizeText = (val: unknown, maxLen: number): string | null =>
+      typeof val === 'string' && val.trim() ? val.trim().slice(0, maxLen) : null;
+
+    const record: GroupVerificationSession = {
+      id,
+      hiker_id: sanitizeText(body.hiker_id, 40) ?? undefined,
+      hiker_email: sanitizeText(body.hiker_email, 160) ?? undefined,
+      group_name: groupName,
+      ranger_name:
+        typeof body.ranger_name === 'string' && body.ranger_name.trim()
+          ? body.ranger_name.trim().slice(0, 100)
+          : 'Ranger Basecamp',
+      mountain_id: typeof body.mountain_id === 'string' ? body.mountain_id : '',
+      mountain_name:
+        typeof body.mountain_name === 'string' ? body.mountain_name.trim().slice(0, 120) : '',
+      trail_name:
+        typeof body.trail_name === 'string' ? body.trail_name.trim().slice(0, 120) : '',
+      expedition_stage: validStage(body.expedition_stage),
+      checkin_photo_url: sanitizePhoto(body.checkin_photo_url),
+      descent_photo_url: sanitizePhoto(body.descent_photo_url),
+      checkin_analysis: body.checkin_analysis ?? null,
+      expected_waste_list: Array.isArray(body.expected_waste_list) ? body.expected_waste_list : [],
+      excluded_reusable_gear: Array.isArray(body.excluded_reusable_gear)
+        ? body.excluded_reusable_gear
+        : [],
+      checkin_qr_payload: sanitizeText(body.checkin_qr_payload, 8000),
+      checkin_qr_digest: sanitizeText(body.checkin_qr_digest, 40),
+      checkin_verified_at: sanitizeText(body.checkin_verified_at, 64),
+      descent_analysis: body.descent_analysis ?? null,
+      descent_qr_payload: sanitizeText(body.descent_qr_payload, 8000),
+      descent_qr_digest: sanitizeText(body.descent_qr_digest, 40),
+      ai_recommended_status: validStatus(body.ai_recommended_status),
+      final_status: validStatus(body.final_status),
+      ranger_decision:
+        body.ranger_decision === 'Catat Kekurangan / Tindak Lanjut' ||
+        body.ranger_decision === 'Verifikasi Reward Plus-One'
+          ? body.ranger_decision
+          : 'Setujui Match',
+      ranger_note: typeof body.ranger_note === 'string' ? body.ranger_note.trim().slice(0, 400) : '',
+      cleared_at: sanitizeText(body.cleared_at, 64),
+      pending_sync: false,
+      is_sample: false,
+      created_at:
+        typeof body.created_at === 'string' ? body.created_at : new Date().toISOString(),
+      verified_at:
+        typeof body.verified_at === 'string' ? body.verified_at : new Date().toISOString(),
+    };
+
+    const existingIdx = persistedStore.prototypeSessions.findIndex((s) => s.id === record.id);
+    if (existingIdx >= 0) {
+      persistedStore.prototypeSessions[existingIdx] = record;
+    } else {
+      persistedStore.prototypeSessions.push(record);
+    }
+    if (persistedStore.prototypeSessions.length > 100) {
+      persistedStore.prototypeSessions = persistedStore.prototypeSessions.slice(-100);
+    }
+    flushStoreToDisk();
+
+    res.json({ ok: true, session: record });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Prototype Role Login (Pendaki & Petugas Basecamp)
+  // ---------------------------------------------------------------------------
+  const prototypeTokens = new Map<string, PrototypeAuthSession>();
+
+  app.post('/api/auth/prototype/login', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const role: PrototypeUserRole = body.role === 'PETUGAS' ? 'PETUGAS' : 'PENDAKI';
+    const isDemo = Boolean(body.isDemo);
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!isDemo) {
+      if (!email || !email.includes('@')) {
+        res.status(400).json({ ok: false, message: 'Masukkan alamat email yang valid.' });
+        return;
+      }
+      if (password.trim().length < 6) {
+        res.status(400).json({ ok: false, message: 'Kata sandi minimal 6 karakter.' });
+        return;
+      }
+      if (role === 'PETUGAS') {
+        const expectedOfficerCode = process.env.OFFICER_PASSCODE?.trim();
+        if (expectedOfficerCode && !timingSafeComparePlain(password, expectedOfficerCode)) {
+          res.status(401).json({
+            ok: false,
+            message: 'Kredensial Petugas tidak valid.',
+          });
+          return;
+        }
+      }
+    }
+
+    const token = crypto.randomBytes(24).toString('hex');
+    const cleanEmail =
+      email || (role === 'PETUGAS' ? 'ranger.basecamp@huluguard.id' : 'pendaki@huluguard.id');
+    const nameFromEmail = cleanEmail
+      .split('@')[0]
+      .replace(/[._-]+/g, ' ')
+      .replace(/\b\w/g, (ch) => ch.toUpperCase())
+      .trim();
+
+    const deterministicHash = crypto
+      .createHash('sha256')
+      .update(`${role}:${cleanEmail}`)
+      .digest('hex')
+      .slice(0, 6)
+      .toUpperCase();
+
+    const session: PrototypeAuthSession = {
+      role,
+      user_id: `${role.toLowerCase()}-${deterministicHash}`,
+      hiker_id: role === 'PENDAKI' ? `HGR-${deterministicHash}` : undefined,
+      display_name: isDemo
+        ? role === 'PETUGAS'
+          ? 'Ranger Surya Handoko'
+          : 'Raka Pratama'
+        : nameFromEmail || (role === 'PETUGAS' ? 'Petugas Basecamp' : 'Pendaki HuluGuard'),
+      email: cleanEmail,
+      post_name: role === 'PETUGAS' ? 'Pos Basecamp Cibodas' : undefined,
+      token,
+      is_demo: isDemo,
+      logged_in_at: new Date().toISOString(),
+    };
+
+    prototypeTokens.set(token, session);
+    res.json({ ok: true, session });
+  });
+
+  app.get('/api/auth/prototype/session', (req: Request, res: Response) => {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ ok: false, message: 'Token sesi tidak ditemukan.' });
+      return;
+    }
+    const session = prototypeTokens.get(token);
+    if (!session) {
+      res.status(401).json({ ok: false, message: 'Sesi tidak ditemukan atau sudah berakhir.' });
+      return;
+    }
+    res.json({ ok: true, session });
   });
 
   if (!isProduction) {

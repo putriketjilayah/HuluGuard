@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  aggregateManagerDashboardStats,
+  mapDecisionToFinalStatus,
+  normalizeCategoryId,
+  recomputeComparisonRows,
+  SAMPLE_PROTOTYPE_SESSIONS,
+} from './prototypeDomain.ts';
+import type { ExpectedWasteEntry } from '../types/prototype.ts';
+
+import {
+  buildCheckinQrPayload,
+  buildDescentQrPayload,
+  generateHikerUniqueId,
+  parseHikerQrOrLookupInput,
+} from './prototypeQr.ts';
+
+test('normalizeCategoryId maps raw category strings strictly to the 4 mandatory categories', () => {
+  assert.equal(normalizeCategoryId('plastic_bottle'), 'plastic_bottle');
+  assert.equal(normalizeCategoryId('Botol Plastik Mineral'), 'plastic_bottle');
+  assert.equal(normalizeCategoryId('food_wrapper'), 'food_wrapper');
+  assert.equal(normalizeCategoryId('Bungkus Mi Instan'), 'food_wrapper');
+  assert.equal(normalizeCategoryId('metal_can'), 'metal_can');
+  assert.equal(normalizeCategoryId('Kaleng Sarden'), 'metal_can');
+  assert.equal(normalizeCategoryId('tisu basah / baterai'), 'other_waste');
+});
+
+test('recomputeComparisonRows detects Match, Review, and Plus-One accurately when expected items change', () => {
+  const expected: ExpectedWasteEntry[] = [
+    {
+      id: '1',
+      category: 'plastic_bottle',
+      item_label: 'Botol Mineral',
+      quantity: 3,
+      confidence: 0.94,
+      visual_notes: '',
+    },
+    {
+      id: '2',
+      category: 'food_wrapper',
+      item_label: 'Bungkus Mie',
+      quantity: 2,
+      confidence: 0.9,
+      visual_notes: '',
+    },
+  ];
+
+  const matchRes = recomputeComparisonRows({
+    expectedList: expected,
+    existingRows: [
+      { category: 'plastic_bottle', expected_qty: 3, descent_detected_qty: 3, difference: 0, confidence: 0.95, condition_notes: '' },
+      { category: 'food_wrapper', expected_qty: 2, descent_detected_qty: 2, difference: 0, confidence: 0.9, condition_notes: '' },
+    ],
+  });
+  assert.equal(matchRes.suggestedStatus, 'Match');
+  assert.equal(matchRes.shortfallTotal, 0);
+
+  const reviewRes = recomputeComparisonRows({
+    expectedList: expected,
+    existingRows: [
+      { category: 'plastic_bottle', expected_qty: 3, descent_detected_qty: 2, difference: -1, confidence: 0.92, condition_notes: '' },
+      { category: 'food_wrapper', expected_qty: 2, descent_detected_qty: 2, difference: 0, confidence: 0.9, condition_notes: '' },
+    ],
+  });
+  assert.equal(reviewRes.suggestedStatus, 'Review');
+  assert.equal(reviewRes.shortfallTotal, 1);
+
+  const plusOneRes = recomputeComparisonRows({
+    expectedList: expected,
+    existingRows: [
+      { category: 'plastic_bottle', expected_qty: 3, descent_detected_qty: 5, difference: 2, confidence: 0.91, condition_notes: '' },
+      { category: 'food_wrapper', expected_qty: 2, descent_detected_qty: 2, difference: 0, confidence: 0.9, condition_notes: '' },
+    ],
+  });
+  assert.equal(plusOneRes.suggestedStatus, 'Plus-One');
+  assert.equal(plusOneRes.extraTotal, 2);
+});
+
+test('aggregateManagerDashboardStats computes totals and waste composition percentages cleanly', () => {
+  const stats = aggregateManagerDashboardStats(SAMPLE_PROTOTYPE_SESSIONS);
+  assert.equal(stats.totalGroups, 3);
+  assert.equal(stats.sampleGroupsCount, 3);
+  assert.equal(stats.liveGroupsCount, 0);
+  assert.equal(stats.matchCount, 1);
+  assert.equal(stats.reviewCount, 1);
+  assert.equal(stats.plusOneCount, 1);
+  assert.ok(stats.totalReusableExcluded >= 4);
+  assert.equal(stats.composition.length, 4);
+
+  const pctSum = stats.composition.reduce((acc, row) => acc + row.percentage, 0);
+  assert.ok(pctSum >= 99.5 && pctSum <= 100.5, `Expected ~100% composition sum, got ${pctSum}`);
+
+  assert.equal(mapDecisionToFinalStatus('Setujui Match'), 'Match');
+  assert.equal(mapDecisionToFinalStatus('Catat Kekurangan / Tindak Lanjut'), 'Review');
+  assert.equal(mapDecisionToFinalStatus('Verifikasi Reward Plus-One'), 'Plus-One');
+});
+
+test('buildCheckinQrPayload & buildDescentQrPayload encode individual hiker ID and round-trip parse cleanly', () => {
+  const hikerId = generateHikerUniqueId();
+  assert.match(hikerId, /^HGR-[A-Z0-9]{6}$/);
+
+  const checkinQr = buildCheckinQrPayload({
+    sessionId: 'live-test-01',
+    hikerId,
+    hikerName: 'Raka Pratama',
+    mountainName: 'Gunung Gede Pangrango',
+    trailName: 'Cibodas',
+    expectedWasteList: [
+      {
+        id: 'i1',
+        category: 'plastic_bottle',
+        item_label: 'Botol Air Mineral',
+        quantity: 2,
+        confidence: 0.95,
+        visual_notes: '',
+      },
+    ],
+  });
+  assert.match(checkinQr.digest, /^HG-[A-F0-9]{4}-[A-F0-9]{4}$/);
+
+  const parsedCheckin = parseHikerQrOrLookupInput(checkinQr.payloadJson);
+  assert.equal(parsedCheckin.ok, true);
+  if (parsedCheckin.ok && parsedCheckin.kind === 'CHECKIN') {
+    assert.equal(parsedCheckin.payload.hiker_id, hikerId);
+    assert.equal(parsedCheckin.payload.total_expected, 2);
+  } else {
+    assert.fail('Expected parsed Check-in QR payload');
+  }
+
+  const descentQr = buildDescentQrPayload({
+    sessionId: 'live-test-01',
+    hikerId,
+    hikerName: 'Raka Pratama',
+    mountainName: 'Gunung Gede Pangrango',
+    trailName: 'Cibodas',
+    recommendedStatus: 'Match',
+    comparisonRows: [
+      {
+        category: 'plastic_bottle',
+        expected_qty: 2,
+        descent_detected_qty: 2,
+        difference: 0,
+        confidence: 0.96,
+        condition_notes: 'Gepeng lengkap',
+      },
+    ],
+    extraCount: 0,
+  });
+
+  const parsedDescent = parseHikerQrOrLookupInput(descentQr.payloadJson);
+  assert.equal(parsedDescent.ok, true);
+  if (parsedDescent.ok && parsedDescent.kind === 'DESCENT') {
+    assert.equal(parsedDescent.payload.recommended_status, 'Match');
+    assert.equal(parsedDescent.payload.hiker_id, hikerId);
+  } else {
+    assert.fail('Expected parsed Descent QR payload');
+  }
+
+  const lookup = parseHikerQrOrLookupInput(hikerId);
+  assert.equal(lookup.ok, true);
+  if (lookup.ok && lookup.kind === 'LOOKUP_ID') {
+    assert.equal(lookup.identifier, hikerId);
+  }
+});

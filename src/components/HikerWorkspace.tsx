@@ -957,9 +957,9 @@ export function HikerWorkspace({
                   )}
                 </div>
 
-                {/* Dark Green Viewfinder Card */}
-                <div className="rounded-3xl bg-[#1B3B2B] p-4 text-[#F8F9F5] shadow-sm">
-                  <div className="mb-3 flex items-center justify-between">
+                {/* Unified Dark Green Camera Capture Card */}
+                <div className="space-y-3 rounded-3xl bg-[#1B3B2B] p-4 text-[#F8F9F5] shadow-sm">
+                  <div className="flex items-center justify-between">
                     <span className="inline-block rounded-full bg-[#C8E3A6] px-3 py-1 text-[11px] font-bold text-[#1B3B2B]">
                       Sebelum mendaki
                     </span>
@@ -971,8 +971,12 @@ export function HikerWorkspace({
                   </div>
 
                   {checkinPhotoUrls.length === 0 ? (
-                    <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[#C8E3A6]/45 bg-[#163124] px-4 py-10 text-center">
-                      <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-[#C8E3A6]/30 bg-[#1B3B2B]">
+                    <button
+                      type="button"
+                      onClick={() => setCameraContext({ mode: 'checkin' })}
+                      className="flex w-full flex-col items-center justify-center rounded-2xl border border-dashed border-[#C8E3A6]/45 bg-[#163124] px-4 py-8 text-center transition hover:border-[#C8E3A6] hover:bg-[#193A2B]"
+                    >
+                      <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[#C8E3A6]/35 bg-[#1B3B2B]">
                         <Camera className="h-5 w-5 text-[#C8E3A6]" aria-hidden="true" />
                       </div>
                       <p className="text-sm font-bold text-[#F8F9F5]">
@@ -981,7 +985,7 @@ export function HikerWorkspace({
                       <p className="mt-0.5 text-[11px] text-[#C8E3A6]/80">
                         Makanan, minuman, dan kemasannya (bisa lebih dari 1 foto).
                       </p>
-                    </div>
+                    </button>
                   ) : (
                     <div className="grid grid-cols-3 gap-2">
                       {checkinPhotoUrls.map((url, idx) => (
@@ -1018,6 +1022,57 @@ export function HikerWorkspace({
                       )}
                     </div>
                   )}
+
+                  {/* Integrated Camera & Gallery Controls Right Inside Capture Card */}
+                  {checkinPhotoUrls.length === 0 ? (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <button
+                        type="button"
+                        onClick={() => setCameraContext({ mode: 'checkin' })}
+                        className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-2xl bg-[#C8E3A6] px-4 py-2.5 text-sm font-bold text-[#1B3B2B] transition hover:bg-[#BAE08F]"
+                      >
+                        <Camera className="h-4 w-4" aria-hidden="true" />
+                        <span>Buka kamera</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => checkinGalleryInputRef.current?.click()}
+                        className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-2xl border border-[#C8E3A6]/40 bg-[#163124] px-4 py-2.5 text-xs font-bold text-[#C8E3A6] transition hover:bg-[#1E4432]"
+                      >
+                        <ImageIcon className="h-4 w-4" aria-hidden="true" />
+                        <span>Pilih dari galeri (multi-foto)</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setCameraContext({ mode: 'checkin' })}
+                          className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-[#C8E3A6]/40 bg-[#163124] px-3 text-xs font-bold text-[#C8E3A6] transition hover:bg-[#1E4432]"
+                        >
+                          <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Tambah Kamera</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => checkinGalleryInputRef.current?.click()}
+                          className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-[#C8E3A6]/40 bg-[#163124] px-3 text-xs font-bold text-[#C8E3A6] transition hover:bg-[#1E4432]"
+                        >
+                          <ImageIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Tambah Galeri</span>
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void processCheckinImages(checkinPhotoUrls)}
+                        className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-[#C8E3A6] px-4 py-2.5 text-sm font-bold text-[#1B3B2B] transition hover:bg-[#BAE08F]"
+                      >
+                        <span>Analisis &amp; Tinjau ({checkinPhotoUrls.length} Foto)</span>
+                        <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {/* Biar fotonya mudah dicek */}
@@ -1048,59 +1103,6 @@ export function HikerWorkspace({
                     </div>
                   </div>
                 </div>
-              </div>
-
-              {/* Bottom Action Buttons */}
-              <div className="space-y-2 pt-3 text-center">
-                {checkinPhotoUrls.length > 0 ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => void processCheckinImages(checkinPhotoUrls)}
-                      className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-[#1B3B2B] px-4 py-2.5 text-sm font-bold text-[#F8F9F5] transition hover:bg-[#142D20]"
-                    >
-                      <span>Analisis &amp; Tinjau ({checkinPhotoUrls.length} Foto)</span>
-                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                    </button>
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setCameraContext({ mode: 'checkin' })}
-                        className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-[#C8E3A6] px-3 text-xs font-bold text-[#1B3B2B]"
-                      >
-                        <Camera className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Tambah Kamera</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => checkinGalleryInputRef.current?.click()}
-                        className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-[#DCE3D6] bg-white px-3 text-xs font-bold text-[#1B3B2B]"
-                      >
-                        <ImageIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Tambah Galeri</span>
-                      </button>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setCameraContext({ mode: 'checkin' })}
-                      className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-[#C8E3A6] px-4 py-2.5 text-sm font-bold text-[#1B3B2B] transition hover:bg-[#BAE08F]"
-                    >
-                      <Camera className="h-4 w-4" aria-hidden="true" />
-                      <span>Buka kamera</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => checkinGalleryInputRef.current?.click()}
-                      className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 text-xs font-semibold text-[#1B3B2B] hover:underline"
-                    >
-                      <ImageIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Pilih dari galeri (bisa multi-foto)</span>
-                    </button>
-                  </>
-                )}
               </div>
             </div>
           )}

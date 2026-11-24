@@ -57,7 +57,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,txt,wasm,onnx}'],
+          globPatterns: ['**/*.{js,mjs,css,html,ico,png,jpg,jpeg,webp,svg,txt,wasm,onnx}'],
           maximumFileSizeToCacheInBytes: 30 * 1024 * 1024,
           cleanupOutdatedCaches: true,
           skipWaiting: true,
@@ -65,7 +65,7 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [/^\/api\//],
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),

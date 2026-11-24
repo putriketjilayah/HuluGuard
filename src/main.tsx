@@ -5,8 +5,30 @@ import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import './index.css';
 
-if ('serviceWorker' in navigator) {
-  registerSW({ immediate: true });
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  if (import.meta.env.PROD) {
+    const updateSW = registerSW({
+      immediate: true,
+      onNeedRefresh() {
+        void updateSW(true);
+      },
+    });
+  } else {
+    // In development preview, unregister any stale dev PWA Service Workers
+    // so live code changes are never shadowed by old cached bundles.
+    void navigator.serviceWorker.getRegistrations().then((registrations) => {
+      for (const reg of registrations) {
+        void reg.unregister();
+      }
+    });
+    if ('caches' in window) {
+      void window.caches.keys().then((keys) => {
+        for (const key of keys) {
+          void window.caches.delete(key);
+        }
+      });
+    }
+  }
 }
 
 createRoot(document.getElementById('root')!).render(

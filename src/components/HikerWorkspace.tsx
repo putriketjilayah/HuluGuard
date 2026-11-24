@@ -1614,18 +1614,30 @@ export function HikerWorkspace({
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                 <div className="flex flex-col justify-between rounded-2xl bg-[#1B3B2B] p-4 text-[#F8F9F5]">
                   <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-[#C8E3A6]">
-                    <span>Skor Kepercayaan</span>
-                    <Star className="h-4 w-4 fill-[#C8E3A6] text-[#C8E3A6]" aria-hidden="true" />
+                    <span>Rating Pendaki</span>
+                    <span className="inline-flex items-center gap-0.5" aria-label={`Rating ${trustSummary.score.toFixed(1)} dari 5`}>
+                      {[1, 2, 3, 4, 5].map((starIdx) => (
+                        <Star
+                          key={starIdx}
+                          className={`h-3 w-3 ${
+                            trustSummary.score >= starIdx - 0.2
+                              ? 'fill-[#C8E3A6] text-[#C8E3A6]'
+                              : 'text-[#C8E3A6]/35'
+                          }`}
+                          aria-hidden="true"
+                        />
+                      ))}
+                    </span>
                   </div>
                   <div className="mt-3">
                     <div className="flex items-baseline gap-1.5">
                       <span className="font-mono text-2xl font-extrabold tabular-nums">
                         {trustSummary.score.toFixed(1)}
                       </span>
-                      <span className="text-xs text-[#C8E3A6]/90">/ 5.0</span>
+                      <span className="text-xs text-[#C8E3A6]/90">/ 5.0 ★</span>
                     </div>
                     <p className="mt-0.5 text-[11px] text-[#C8E3A6]/90">
-                      {trustSummary.isNewHiker ? 'Pendaki Baru' : 'Terverifikasi Pos'}
+                      {trustSummary.isNewHiker ? 'Pendaki Baru · Skor Awal' : trustBandInfo.label}
                     </p>
                   </div>
                 </div>
@@ -2417,12 +2429,19 @@ export function HikerWorkspace({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2 border-t border-[#EEF2EB] pt-3 text-xs">
+                <div className="grid grid-cols-2 gap-2 border-t border-[#EEF2EB] pt-3 text-xs sm:grid-cols-3">
+                  <div className="rounded-xl bg-[#1B3B2B] p-2.5 text-[#F8F9F5]">
+                    <span className="block text-[10px] text-[#C8E3A6]">Rating Pendaki</span>
+                    <span className="inline-flex items-center gap-1 font-mono text-sm font-extrabold tabular-nums">
+                      <Star className="h-3.5 w-3.5 fill-[#C8E3A6] text-[#C8E3A6]" aria-hidden="true" />
+                      <span>{trustSummary.score.toFixed(1)} / 5.0</span>
+                    </span>
+                  </div>
                   <div className="rounded-xl bg-[#F8F9F5] p-2.5">
                     <span className="block text-[10px] text-[#5C6F63]">ID Pendaki Unik</span>
                     <span className="font-mono font-bold text-[#1B3B2B]">{hikerUniqueId}</span>
                   </div>
-                  <div className="rounded-xl bg-[#F8F9F5] p-2.5">
+                  <div className="col-span-2 rounded-xl bg-[#F8F9F5] p-2.5 sm:col-span-1">
                     <span className="block text-[10px] text-[#5C6F63]">Status Koneksi</span>
                     <span className="inline-flex items-center gap-1 font-semibold text-[#1B3B2B]">
                       {isOnline ? (

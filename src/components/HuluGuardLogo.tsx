@@ -5,8 +5,7 @@ interface HuluGuardLogoProps {
   compactMarkOnly?: boolean;
 }
 
-export const HULUGUARD_LOGO_SRC =
-  '/assets/aistudio/WhatsApp_Image_2026-11-24_at_7.47.14_PM_09fc9050.jpeg';
+export const HULUGUARD_LOGO_SRC = '/assets/huluguard-mark.png';
 
 export function HuluGuardLogo({
   size = 'md',
@@ -14,35 +13,31 @@ export function HuluGuardLogo({
   tone = 'light',
   compactMarkOnly = false,
 }: HuluGuardLogoProps) {
-  const boxSize =
+  const markSize =
     size === 'lg'
-      ? 'h-16 w-16 rounded-2xl p-1.5'
+      ? 'h-20 w-20 sm:h-24 sm:w-24'
       : size === 'sm'
-      ? 'h-9 w-9 rounded-xl p-1'
-      : 'h-11 w-11 rounded-xl p-1';
+      ? 'h-12 w-12'
+      : 'h-14 w-14';
 
   const titleSize =
     size === 'lg'
       ? 'text-2xl sm:text-3xl'
       : size === 'sm'
-      ? 'text-lg'
+      ? 'text-lg sm:text-xl'
       : 'text-xl sm:text-2xl';
 
   const titleColor = tone === 'dark' ? 'text-[#F8F9F5]' : 'text-[#1B3B2B]';
   const subtitleColor = tone === 'dark' ? 'text-[#C8E3A6]' : 'text-[#5C6F63]';
 
   return (
-    <div className="inline-flex items-center gap-2.5 shrink-0">
-      <div
-        className={`flex shrink-0 items-center justify-center overflow-hidden border border-[#DCE3D6] bg-[#F8F9F5] shadow-2xs ${boxSize}`}
-      >
-        <img
-          src={HULUGUARD_LOGO_SRC}
-          alt="Logo resmi HuluGuard"
-          referrerPolicy="no-referrer"
-          className="h-full w-full rounded-lg object-cover"
-        />
-      </div>
+    <div className="inline-flex items-center gap-3 shrink-0">
+      <img
+        src={HULUGUARD_LOGO_SRC}
+        alt="Logo resmi HuluGuard"
+        referrerPolicy="no-referrer"
+        className={`shrink-0 object-contain drop-shadow-xs ${markSize}`}
+      />
       {!compactMarkOnly && (
         <div className="min-w-0">
           <span

@@ -91,14 +91,12 @@ export function PrototypeQrCard({
     <div className="rounded-2xl border border-[#DCE3D6] bg-[#F8F9F5] p-3.5 sm:p-4">
       <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#E3E7DE] pb-2.5">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-[#DCE3D6] bg-white p-0.5">
-            <img
-              src={HULUGUARD_LOGO_SRC}
-              alt="HuluGuard"
-              referrerPolicy="no-referrer"
-              className="h-full w-full rounded-lg object-cover"
-            />
-          </div>
+          <img
+            src={HULUGUARD_LOGO_SRC}
+            alt="HuluGuard"
+            referrerPolicy="no-referrer"
+            className="h-11 w-11 shrink-0 object-contain"
+          />
           <div>
             <p className="text-xs font-bold text-[#1B3B2B]">{title}</p>
             <p className="text-[11px] text-[#5C6F63]">{subtitle}</p>

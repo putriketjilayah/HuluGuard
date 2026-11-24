@@ -810,15 +810,19 @@ export function HikerWorkspace({
             const files = Array.from(e.target.files ?? []).slice(0, 6);
             e.target.value = '';
             if (files.length === 0) return;
-            const targetMaxEdge = files.length >= 4 ? 800 : 1024;
-            const targetQuality = files.length >= 4 ? 0.68 : 0.75;
-            const compressed = await Promise.all(
-              files.map((f) => compressImageFile(f, targetMaxEdge, targetQuality))
-            );
-            handleAddCheckinPhotos(
-              compressed.map((c) => c.dataUrl),
-              `${compressed.length} foto ditambahkan`
-            );
+            const targetMaxEdge = files.length >= 4 ? 720 : 896;
+            const targetQuality = files.length >= 4 ? 0.65 : 0.72;
+            try {
+              const compressed = await Promise.all(
+                files.map((f) => compressImageFile(f, targetMaxEdge, targetQuality))
+              );
+              handleAddCheckinPhotos(
+                compressed.map((c) => c.dataUrl),
+                `${compressed.length} foto ditambahkan`
+              );
+            } catch {
+              setCheckinError('Salah satu foto gagal dibaca oleh perangkat. Gunakan format JPEG atau PNG.');
+            }
           }}
         />
 
@@ -1424,13 +1428,19 @@ export function HikerWorkspace({
           e.target.value = '';
           const targetId = descentTargetIdRef.current;
           if (files.length === 0 || !targetId) return;
-          const compressed = await Promise.all(
-            files.map((f) => compressImageFile(f, 1024, 0.75))
-          );
-          stageDescentPhotos(
-            targetId,
-            compressed.map((c) => c.dataUrl)
-          );
+          const targetMaxEdge = files.length >= 4 ? 720 : 896;
+          const targetQuality = files.length >= 4 ? 0.65 : 0.72;
+          try {
+            const compressed = await Promise.all(
+              files.map((f) => compressImageFile(f, targetMaxEdge, targetQuality))
+            );
+            stageDescentPhotos(
+              targetId,
+              compressed.map((c) => c.dataUrl)
+            );
+          } catch {
+            setDescentError('Salah satu foto gagal dibaca oleh perangkat. Gunakan format JPEG atau PNG.');
+          }
         }}
       />
 

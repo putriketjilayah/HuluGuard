@@ -11,10 +11,55 @@ import type {
   PrototypeUserRole,
 } from '../types/prototype';
 
-const CLIENT_RETRY_DELAY_MS = 1800;
+const CLIENT_REQUEST_TIMEOUT_MS = 24000;
+const CLIENT_NETWORK_RETRY_DELAY_MS = 800;
 
-function isTransientHttpOrNetworkStatus(status: number): boolean {
-  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+async function postVisionJsonWithTimeout(
+  url: string,
+  payload: unknown
+): Promise<{
+  status: number;
+  json: Record<string, unknown> | null;
+  networkError?: string;
+  timedOut?: boolean;
+}> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CLIENT_REQUEST_TIMEOUT_MS);
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const rawText = await resp.text().catch(() => '');
+    let parsed: Record<string, unknown> | null = null;
+    if (rawText) {
+      try {
+        const obj = JSON.parse(rawText) as unknown;
+        if (obj && typeof obj === 'object') {
+          parsed = obj as Record<string, unknown>;
+        }
+      } catch {
+        parsed = null;
+      }
+    }
+    return {
+      status: resp.status,
+      json: parsed,
+      networkError: !parsed && !resp.ok ? rawText.slice(0, 180) : undefined,
+    };
+  } catch (err) {
+    const isAbort = err instanceof DOMException && err.name === 'AbortError';
+    return {
+      status: 0,
+      json: null,
+      timedOut: isAbort,
+      networkError: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function loginPrototypeAccount(params: {
@@ -75,51 +120,65 @@ export async function analyzeCheckinPhotoWithGemini(params: {
 
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     if (attempt > 1) {
-      await new Promise((r) => setTimeout(r, CLIENT_RETRY_DELAY_MS));
+      await new Promise((r) => setTimeout(r, CLIENT_NETWORK_RETRY_DELAY_MS));
     }
-    try {
-      const resp = await fetch('/api/vision/analyze-checkin', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...params,
-          imageDataUrl: urls[0] ?? params.imageDataUrl ?? '',
-          imageDataUrls: urls,
-        }),
-      });
-      lastStatus = resp.status;
-      const json = (await resp.json().catch(() => null)) as
-        | ({ ok: true } & CheckinVisionAnalysis)
-        | { ok?: false; message?: string; error?: string; debugDetail?: string }
-        | null;
+    const res = await postVisionJsonWithTimeout('/api/vision/analyze-checkin', {
+      ...params,
+      imageDataUrl: urls[0] ?? params.imageDataUrl ?? '',
+      imageDataUrls: urls,
+    });
 
-      if (resp.ok && json && json.ok) {
-        return {
-          ok: true,
-          analysis: {
-            engine: json.engine,
-            analyzed_at: json.analyzed_at,
-            expected_waste_list: json.expected_waste_list,
-            excluded_reusable_gear: json.excluded_reusable_gear,
-            scene_summary: json.scene_summary,
-          },
-        };
-      }
+    lastStatus = res.status;
+    const json = res.json as
+      | ({ ok: true } & CheckinVisionAnalysis)
+      | { ok?: false; message?: string; error?: string; debugDetail?: string }
+      | null;
 
+    if (res.status >= 200 && res.status < 300 && json && json.ok) {
+      return {
+        ok: true,
+        analysis: {
+          engine: json.engine,
+          analyzed_at: json.analyzed_at,
+          expected_waste_list: json.expected_waste_list,
+          excluded_reusable_gear: json.excluded_reusable_gear,
+          scene_summary: json.scene_summary,
+        },
+      };
+    }
+
+    if (res.timedOut) {
       lastMessage =
-        (json && 'message' in json && json.message) ||
-        'Gagal menganalisis foto bawaan secara otomatis. Silakan tambah item manual di bawah.';
+        'Waktu pemindaian foto habis karena server sedang lambat. Ketuk Periksa Ulang atau tambah item manual di bawah.';
+      lastDebugDetail = res.networkError || 'Client timeout 24s';
+      break;
+    }
+
+    if (res.status === 413) {
+      lastMessage =
+        'Ukuran foto terlalu besar untuk sekali kirim. Kurangi jumlah foto atau unggah bertahap.';
+      lastDebugDetail = 'HTTP 413 Payload Too Large';
+      break;
+    }
+
+    if (json && 'message' in json && typeof json.message === 'string' && json.message.trim()) {
+      lastMessage = json.message;
       lastDebugDetail =
-        (json && 'debugDetail' in json && json.debugDetail) || `HTTP ${resp.status}`;
+        ('debugDetail' in json && typeof json.debugDetail === 'string' && json.debugDetail) ||
+        `HTTP ${res.status}`;
+      // Server already ran primary + fallback model; do not double-burn quota on 429/503/502/403.
+      break;
+    }
 
-      if (!isTransientHttpOrNetworkStatus(resp.status)) {
-        break;
-      }
-    } catch (err) {
-      lastStatus = 0;
-      lastDebugDetail = err instanceof Error ? err.message : String(err);
-      lastMessage =
-        'Koneksi ke server analisis foto terganggu. Ketuk Periksa Ulang atau tambah item manual di bawah.';
+    lastDebugDetail = res.networkError || `HTTP ${res.status || 'NETWORK_ERROR'}`;
+    lastMessage =
+      res.status >= 500
+        ? 'Server analisis foto sedang padat atau kehabisan waktu (timeout). Ketuk Periksa Ulang atau tambah item manual di bawah.'
+        : 'Koneksi ke server analisis foto terganggu. Pastikan internet aktif lalu ketuk Periksa Ulang.';
+
+    // Only perform 1 quick retry on genuine socket drop (status 0) or gateway 504
+    if (res.status !== 0 && res.status !== 504) {
+      break;
     }
   }
 
@@ -162,55 +221,65 @@ export async function analyzeDescentPhotoWithGemini(params: {
 
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     if (attempt > 1) {
-      await new Promise((r) => setTimeout(r, CLIENT_RETRY_DELAY_MS));
+      await new Promise((r) => setTimeout(r, CLIENT_NETWORK_RETRY_DELAY_MS));
     }
-    try {
-      const resp = await fetch('/api/vision/analyze-descent', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...params,
-          descentImageDataUrl: descentUrls[0] ?? params.descentImageDataUrl ?? '',
-          descentImageDataUrls: descentUrls,
-          checkinImageDataUrl: checkinUrls[0] ?? params.checkinImageDataUrl ?? null,
-          checkinImageDataUrls: checkinUrls,
-        }),
-      });
-      lastStatus = resp.status;
-      const json = (await resp.json().catch(() => null)) as
-        | ({ ok: true } & DescentVisionAnalysis)
-        | { ok?: false; message?: string; error?: string; debugDetail?: string }
-        | null;
+    const res = await postVisionJsonWithTimeout('/api/vision/analyze-descent', {
+      ...params,
+      descentImageDataUrl: descentUrls[0] ?? params.descentImageDataUrl ?? '',
+      descentImageDataUrls: descentUrls,
+      checkinImageDataUrl: checkinUrls[0] ?? params.checkinImageDataUrl ?? null,
+      checkinImageDataUrls: checkinUrls,
+    });
 
-      if (resp.ok && json && json.ok) {
-        return {
-          ok: true,
-          analysis: {
-            engine: json.engine,
-            analyzed_at: json.analyzed_at,
-            recommended_status: json.recommended_status,
-            comparison_rows: json.comparison_rows,
-            extra_items_found: json.extra_items_found,
-            ai_explanation: json.ai_explanation,
-            lighting_or_damage_flags: json.lighting_or_damage_flags,
-          },
-        };
-      }
+    lastStatus = res.status;
+    const json = res.json as
+      | ({ ok: true } & DescentVisionAnalysis)
+      | { ok?: false; message?: string; error?: string; debugDetail?: string }
+      | null;
 
-      lastMessage =
-        (json && 'message' in json && json.message) ||
-        'Gagal mencocokkan foto sampah turun. Silakan coba lagi.';
+    if (res.status >= 200 && res.status < 300 && json && json.ok) {
+      return {
+        ok: true,
+        analysis: {
+          engine: json.engine,
+          analyzed_at: json.analyzed_at,
+          recommended_status: json.recommended_status,
+          comparison_rows: json.comparison_rows,
+          extra_items_found: json.extra_items_found,
+          ai_explanation: json.ai_explanation,
+          lighting_or_damage_flags: json.lighting_or_damage_flags,
+        },
+      };
+    }
+
+    if (res.timedOut) {
+      lastMessage = 'Waktu pencocokan foto habis karena server sedang lambat. Silakan coba lagi.';
+      lastDebugDetail = res.networkError || 'Client timeout 24s';
+      break;
+    }
+
+    if (res.status === 413) {
+      lastMessage = 'Ukuran foto terlalu besar untuk sekali kirim. Kurangi jumlah foto lalu coba lagi.';
+      lastDebugDetail = 'HTTP 413 Payload Too Large';
+      break;
+    }
+
+    if (json && 'message' in json && typeof json.message === 'string' && json.message.trim()) {
+      lastMessage = json.message;
       lastDebugDetail =
-        (json && 'debugDetail' in json && json.debugDetail) || `HTTP ${resp.status}`;
+        ('debugDetail' in json && typeof json.debugDetail === 'string' && json.debugDetail) ||
+        `HTTP ${res.status}`;
+      break;
+    }
 
-      if (!isTransientHttpOrNetworkStatus(resp.status)) {
-        break;
-      }
-    } catch (err) {
-      lastStatus = 0;
-      lastDebugDetail = err instanceof Error ? err.message : String(err);
-      lastMessage =
-        'Tidak dapat terhubung ke layanan analisis foto. Pastikan koneksi internet aktif lalu coba lagi.';
+    lastDebugDetail = res.networkError || `HTTP ${res.status || 'NETWORK_ERROR'}`;
+    lastMessage =
+      res.status >= 500
+        ? 'Server analisis foto sedang padat atau timeout. Silakan coba beberapa detik lagi.'
+        : 'Tidak dapat terhubung ke layanan analisis foto. Pastikan koneksi internet aktif lalu coba lagi.';
+
+    if (res.status !== 0 && res.status !== 504) {
+      break;
     }
   }
 

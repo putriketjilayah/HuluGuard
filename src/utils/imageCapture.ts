@@ -5,12 +5,12 @@ export interface CompressedImageResult {
   sizeBytes: number;
 }
 
-const DEFAULT_MAX_WIDTH = 1024;
-const DEFAULT_JPEG_QUALITY = 0.75;
+const DEFAULT_MAX_WIDTH = 896;
+const DEFAULT_JPEG_QUALITY = 0.72;
 
 /**
  * Compresses an uploaded/captured image file locally on the device
- * (max longest edge 1024px, JPEG quality 0.75) for fast & lightweight Gemini Vision analysis.
+ * (max longest edge 896px, JPEG quality 0.72) for fast & reliable mobile Gemini Vision analysis.
  */
 export async function compressImageFile(
   file: File,

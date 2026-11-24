@@ -75,17 +75,21 @@ export function HikerCameraModal({
 
   const handleFilePicked = async (file: File | undefined) => {
     if (!file) return;
-    const compressed = await compressImageFile(file, 1024, 0.75);
-    onCaptureDataUrl(
-      compressed.dataUrl,
-      `${compressed.width}×${compressed.height}px · ${(compressed.sizeBytes / 1024).toFixed(0)} KB`
-    );
+    try {
+      const compressed = await compressImageFile(file, 896, 0.72);
+      onCaptureDataUrl(
+        compressed.dataUrl,
+        `${compressed.width}×${compressed.height}px · ${(compressed.sizeBytes / 1024).toFixed(0)} KB`
+      );
+    } catch {
+      onClose();
+    }
   };
 
   const handleShutterClick = () => {
     const video = videoRef.current;
     if (cameraReady && video && video.videoWidth > 0 && video.videoHeight > 0) {
-      const maxEdge = 1024;
+      const maxEdge = 896;
       const scale = Math.min(1, maxEdge / Math.max(video.videoWidth, video.videoHeight));
       const w = Math.max(1, Math.round(video.videoWidth * scale));
       const h = Math.max(1, Math.round(video.videoHeight * scale));
@@ -95,7 +99,7 @@ export function HikerCameraModal({
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.drawImage(video, 0, 0, w, h);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
         onCaptureDataUrl(dataUrl, `${w}×${h}px · Kamera Langsung`);
         return;
       }

@@ -1387,14 +1387,52 @@ async function startServer() {
 
   function isTransientVisionError(err: unknown): boolean {
     const msg = err instanceof Error ? err.message : String(err);
-    return /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|quota|500|INTERNAL|ECONNRESET|ETIMEDOUT|fetch failed|temporarily unavailable/i.test(
+    return /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|quota|500|INTERNAL|ECONNRESET|ETIMEDOUT|fetch failed|temporarily unavailable|TIMEOUT/i.test(
       msg
     );
+  }
+
+  function isQuotaExceededError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err);
+    return /429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg);
   }
 
   function isRetryableOrFallbackModelError(err: unknown): boolean {
     const msg = err instanceof Error ? err.message : String(err);
     return isTransientVisionError(err) || /404|NOT_FOUND/i.test(msg);
+  }
+
+  async function callVisionWithTimeout(
+    ai: GoogleGenAI,
+    modelName: string,
+    contents: {
+      parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }>;
+    },
+    responseSchema: Record<string, unknown>,
+    timeoutMs: number
+  ) {
+    const isGemini4 = modelName.startsWith('gemini-4-');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const apiPromise = ai.models.generateContent({
+        model: modelName,
+        contents,
+        config: {
+          seed: 42,
+          responseMimeType: 'application/json',
+          responseSchema,
+          ...(isGemini4 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+        },
+      });
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`VISION_TIMEOUT after ${timeoutMs}ms`));
+        }, timeoutMs);
+      });
+      return await Promise.race([apiPromise, timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async function generateServerVisionWithRetry(
@@ -1409,33 +1447,32 @@ async function startServer() {
     let lastError: unknown;
     const modelErrors: string[] = [];
 
-    for (const modelName of GEMINI_VISION_FALLBACK_MODELS) {
-      const retryDelaysMs = [0, 1200];
-      const isGemini4 = modelName.startsWith('gemini-4-');
+    for (let mIdx = 0; mIdx < GEMINI_VISION_FALLBACK_MODELS.length; mIdx += 1) {
+      const modelName = GEMINI_VISION_FALLBACK_MODELS[mIdx];
+      const isFinalFallbackModel = mIdx === GEMINI_VISION_FALLBACK_MODELS.length - 1;
+      // Primary model: 1 clean call (11s guard). Final fallback: at most 1 quick 503 retry (no retry on 429 quota).
+      const maxAttempts = isFinalFallbackModel ? 2 : 1;
 
-      for (let i = 0; i < retryDelaysMs.length; i += 1) {
-        if (retryDelaysMs[i] > 0) {
-          await new Promise((r) => setTimeout(r, retryDelaysMs[i]));
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        if (attempt > 0) {
+          await new Promise((r) => setTimeout(r, 600));
         }
         try {
-          const response = await ai.models.generateContent({
-            model: modelName,
-            contents: params.contents,
-            config: {
-              seed: 42,
-              responseMimeType: 'application/json',
-              responseSchema: params.responseSchema,
-              ...(isGemini4 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
-            },
-          });
+          const response = await callVisionWithTimeout(
+            ai,
+            modelName,
+            params.contents,
+            params.responseSchema,
+            attempt === 0 ? 11000 : 8500
+          );
           return { response, modelUsed: modelName };
         } catch (err) {
           lastError = err;
           const errMsg = err instanceof Error ? err.message : String(err);
-          const summary = `${modelName}#${i + 1}: ${errMsg.replace(/\s+/g, ' ').slice(0, 140)}`;
+          const summary = `${modelName}#${attempt + 1}: ${errMsg.replace(/\s+/g, ' ').slice(0, 140)}`;
           modelErrors.push(summary);
           console.error(`[HuluGuard Gemini Vision] ${summary}`);
-          if (/404|NOT_FOUND/i.test(errMsg)) {
+          if (/404|NOT_FOUND/i.test(errMsg) || isQuotaExceededError(err)) {
             break;
           }
           if (!isRetryableOrFallbackModelError(err)) {
@@ -1462,30 +1499,32 @@ async function startServer() {
         : '';
     const debugDetail =
       modelErrors || `${GEMINI_VISION_MODEL}: ${rawMsg.replace(/\s+/g, ' ').slice(0, 240)}`;
-    if (/403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(rawMsg)) {
+    const combined = `${rawMsg} ${modelErrors}`;
+
+    if (/403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(combined)) {
       return {
         status: 403,
         message: 'Akses layanan analisis foto ditolak atau kunci API server belum valid.',
         debugDetail,
       };
     }
-    if (/429|RESOURCE_EXHAUSTED|quota/i.test(rawMsg)) {
+    if (/429|RESOURCE_EXHAUSTED|quota/i.test(combined)) {
       return {
         status: 429,
         message:
-          'Batas antrean permintaan pemindaian sedang penuh. Tunggu sebentar lalu ketuk Periksa Ulang, atau tambah item secara manual di bawah.',
+          'Kuota permintaan pemindaian AI sementara penuh. Tunggu sebentar lalu ketuk Periksa Ulang, atau tambah item manual di bawah.',
         debugDetail,
       };
     }
-    if (isTransientVisionError(err)) {
+    if (isTransientVisionError(err) || /503|UNAVAILABLE|high demand|TIMEOUT/i.test(combined)) {
       return {
         status: 503,
         message:
-          'Koneksi ke server analisis foto sedang padat. Ketuk Periksa Ulang beberapa detik lagi, atau lanjutkan input item manual di bawah.',
+          'Server analisis foto sedang padat sementara. Ketuk Periksa Ulang beberapa detik lagi, atau lanjutkan input item manual di bawah.',
         debugDetail,
       };
     }
-    if (/404|NOT_FOUND/i.test(rawMsg)) {
+    if (/404|NOT_FOUND/i.test(combined)) {
       return {
         status: 502,
         message: 'Layanan analisis foto tidak tersedia sementara. Silakan input item manual di bawah.',

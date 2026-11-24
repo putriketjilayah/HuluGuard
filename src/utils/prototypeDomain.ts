@@ -1,9 +1,13 @@
 import type {
+  CommunityPost,
   DescentComparisonRow,
   ExpectedWasteEntry,
   ExtraTrailWasteEntry,
   GroupVerificationSession,
   RangerFinalDecision,
+  StewardLeaderboardEntry,
+  TrustScoreBand,
+  TrustScoreSummary,
   VerificationStatus,
   WasteCategoryId,
 } from '../types/prototype';
@@ -82,6 +86,82 @@ export function normalizeCategoryId(raw: string): WasteCategoryId {
     return 'metal_can';
   }
   return 'other_waste';
+}
+
+export function getTrustScoreBand(
+  score: number,
+  isNewHiker = false
+): { band: TrustScoreBand; label: string; officerLabel: string; badgeClass: string } {
+  if (score >= 4.5) {
+    return {
+      band: 'trusted',
+      label: isNewHiker ? 'Pendaki Baru · Terpercaya' : 'Patuh Zero-Waste',
+      officerLabel: isNewHiker ? 'Pendaki Baru' : 'Terpercaya · Patuh Zero-Waste',
+      badgeClass: 'border-[#C8E3A6] bg-[#E8F0E4] text-[#1B3B2B]',
+    };
+  }
+  if (score >= 3.0) {
+    return {
+      band: 'attention',
+      label: 'Perlu Perhatian',
+      officerLabel: 'Perlu Perhatian · Riwayat Minor',
+      badgeClass: 'border-[#E7C88B] bg-[#FEF7E6] text-[#8C5319]',
+    };
+  }
+  return {
+    band: 'priority',
+    label: 'Prioritas Inspeksi',
+    officerLabel: 'Prioritas Inspeksi · Riwayat Pelanggaran',
+    badgeClass: 'border-[#E6ABA3] bg-[#FDF1EF] text-[#9E2F21]',
+  };
+}
+
+/**
+ * Gojek-style Trust Score calculation (0.0 - 5.0):
+ * - New hikers start at 5.0 ("Pendaki Baru")
+ * - Verified Match keeps/nudges high score (+0.05 up to 5.0)
+ * - Verified Plus-One boosts score (+0.15 up to 5.0)
+ * - Verified Review (shortfall violation) lowers score proportionally (-0.5)
+ */
+export function computeHikerTrustScore(
+  sessions: GroupVerificationSession[],
+  isDemo = false
+): TrustScoreSummary {
+  const verifiedSessions = sessions.filter(
+    (s) => !s.is_sample && s.expedition_stage === 'CLEARED'
+  );
+
+  let score = isDemo ? 4.9 : 5.0;
+  let verifiedHikesCount = isDemo ? 12 : 0;
+  let plusOneCount = isDemo ? 3 : 0;
+  let reviewViolationCount = 0;
+
+  for (const s of verifiedSessions) {
+    verifiedHikesCount += 1;
+    if (s.final_status === 'Plus-One') {
+      plusOneCount += 1;
+      score = Math.min(5.0, score + 0.15);
+    } else if (s.final_status === 'Review') {
+      reviewViolationCount += 1;
+      score = Math.max(0.0, score - 0.5);
+    } else {
+      score = Math.min(5.0, score + 0.05);
+    }
+  }
+
+  const roundedScore = Math.round(score * 10) / 10;
+  const isNewHiker = !isDemo && verifiedHikesCount === 0;
+  const bandInfo = getTrustScoreBand(roundedScore, isNewHiker);
+
+  return {
+    score: roundedScore,
+    verifiedHikesCount,
+    plusOneCount,
+    reviewViolationCount,
+    isNewHiker,
+    band: bandInfo.band,
+    label: bandInfo.label,
+  };
 }
 
 export function buildDiscrepancyHighlights(params: {
@@ -323,18 +403,115 @@ export function aggregateManagerDashboardStats(
   };
 }
 
+export const SAMPLE_STEWARDS_LEADERBOARD: StewardLeaderboardEntry[] = [
+  {
+    uid: 'steward-01',
+    hiker_id: 'HGR-91A4C2',
+    display_name: 'Nadia Kusuma',
+    city: 'Bandung',
+    trust_score: 5.0,
+    plus_one_count: 9,
+    verified_hikes_count: 18,
+  },
+  {
+    uid: 'steward-02',
+    hiker_id: 'HGR-73B8E1',
+    display_name: 'Dimas Prasetyo',
+    city: 'Yogyakarta',
+    trust_score: 5.0,
+    plus_one_count: 7,
+    verified_hikes_count: 15,
+  },
+  {
+    uid: 'steward-03',
+    hiker_id: 'HGR-52F9D0',
+    display_name: 'Alya Maharani',
+    city: 'Malang',
+    trust_score: 4.9,
+    plus_one_count: 5,
+    verified_hikes_count: 14,
+  },
+  {
+    uid: 'pendaki-294624',
+    hiker_id: 'HGR-294624',
+    display_name: 'Raka Pratama',
+    city: 'Bogor',
+    trust_score: 4.9,
+    plus_one_count: 3,
+    verified_hikes_count: 12,
+  },
+];
+
+export const SAMPLE_COMMUNITY_POSTS: CommunityPost[] = [
+  {
+    id: 'post-ann-cibodas-01',
+    author_uid: 'petugas-810342',
+    author_name: 'Ranger Surya Handoko',
+    author_role: 'PETUGAS',
+    kind: 'announcement',
+    tag: 'Pengumuman Basecamp',
+    mountain_name: 'Gunung Gede Pangrango',
+    trail_name: 'Pos Cibodas & Pos Gunung Putri',
+    content:
+      'Operasi Bersih Jalur akhir pekan dimulai pukul 06.30 WIB di Pos Kandang Badak. Pendaki yang lintas jalur (Naik Cibodas → Turun Gunung Putri) tetap dapat scan QR Turun langsung di Pos Gunung Putri.',
+    supporter_uids: ['steward-01', 'steward-02', 'pendaki-294624'],
+    pinned: true,
+    created_at: '2026-11-23T06:00:00.000Z',
+    updated_at: '2026-11-23T06:00:00.000Z',
+  },
+  {
+    id: 'post-hiker-merbabu-01',
+    author_uid: 'steward-01',
+    author_name: 'Nadia Kusuma',
+    author_role: 'PENDAKI',
+    author_hiker_id: 'HGR-91A4C2',
+    author_trust_score: 5.0,
+    kind: 'post',
+    tag: 'Aksi Bersih Gunung',
+    mountain_name: 'Gunung Merbabu',
+    trail_name: 'Selo → Suwanting',
+    content:
+      'Turun lewat Pos Suwanting setelah naik dari Selo. Berhasil membawa turun 4 botol plastik kusam & 3 bungkus sachet tambahan dari Sabana 1 agar masuk verifikasi Plus-One.',
+    supporter_uids: ['steward-02', 'steward-03'],
+    pinned: false,
+    created_at: '2026-11-22T15:30:00.000Z',
+    updated_at: '2026-11-22T15:30:00.000Z',
+  },
+  {
+    id: 'post-hiker-prau-02',
+    author_uid: 'steward-02',
+    author_name: 'Dimas Prasetyo',
+    author_role: 'PENDAKI',
+    author_hiker_id: 'HGR-73B8E1',
+    author_trust_score: 5.0,
+    kind: 'post',
+    tag: 'Tips Zero-Waste',
+    mountain_name: 'Gunung Prau',
+    trail_name: 'Patak Banteng',
+    content:
+      'Pindahkan bumbu, kopi, dan beras ke wadah kotak makan atau botol tumbler sebelum foto check-in. Daftar sampah wajib turun jadi lebih ringkas dan tas carrier jauh lebih bersih.',
+    supporter_uids: ['steward-01'],
+    pinned: false,
+    created_at: '2026-11-21T10:15:00.000Z',
+    updated_at: '2026-11-21T10:15:00.000Z',
+  },
+];
+
 export const SAMPLE_PROTOTYPE_SESSIONS: GroupVerificationSession[] = [
   {
     id: 'sample-session-gede-01',
+    hiker_id: 'HGR-108245',
     group_name: 'Kelompok Edelweiss-04 (Sampel)',
     ranger_name: 'Ranger Surya Handoko',
     mountain_id: 'b8a1d7c0-1111-4000-8000-000000000001',
     mountain_name: 'Gunung Gede Pangrango',
     trail_name: 'Cibodas',
+    entry_post: 'Pos Cibodas',
+    exit_post: 'Pos Gunung Putri',
     checkin_photo_url: null,
     descent_photo_url: null,
     checkin_analysis: {
-      engine: 'Gemini Multimodal Vision (Sampel Simulasi)',
+      engine: 'Gemini Multimodal Vision (Sampel)',
       analyzed_at: '2026-11-21T06:30:00.000Z',
       expected_waste_list: [
         {
@@ -378,7 +555,7 @@ export const SAMPLE_PROTOTYPE_SESSIONS: GroupVerificationSession[] = [
           reason: 'Alat masak pakai ulang.',
         },
       ],
-      scene_summary: 'Data simulasi check-in kelompok 4 orang dengan logistik lengkap.',
+      scene_summary: 'Data simulasi check-in lintas jalur Pos Cibodas menuju Pos Gunung Putri.',
     },
     expected_waste_list: [
       {
@@ -423,7 +600,7 @@ export const SAMPLE_PROTOTYPE_SESSIONS: GroupVerificationSession[] = [
       },
     ],
     descent_analysis: {
-      engine: 'Gemini Multimodal Vision (Sampel Simulasi)',
+      engine: 'Gemini Multimodal Vision (Sampel)',
       analyzed_at: '2026-11-22T15:10:00.000Z',
       recommended_status: 'Match',
       comparison_rows: [
@@ -463,23 +640,26 @@ export const SAMPLE_PROTOTYPE_SESSIONS: GroupVerificationSession[] = [
       extra_items_found: [],
       ai_explanation:
         'Seluruh 13 item sampah wajib turun terdeteksi lengkap saat descent, termasuk 2 botol plastik yang sudah gepeng dan 2 kaleng bekas yang penyok.',
-      lighting_or_damage_flags: ['Botol diremas dikenali', 'Kemasan terlipat terverifikasi'],
+      lighting_or_damage_flags: ['Botol diremas dikenali', 'Lintas Pos Cibodas → Gunung Putri'],
     },
     ai_recommended_status: 'Match',
     final_status: 'Match',
     ranger_decision: 'Setujui Match',
-    ranger_note: 'Sampah turun lengkap dalam trash bag tertutup rapi.',
+    ranger_note: 'Sampah turun lengkap di Pos Gunung Putri dalam trash bag tertutup rapi.',
     is_sample: true,
     created_at: '2026-11-21T06:30:00.000Z',
     verified_at: '2026-11-22T15:15:00.000Z',
   },
   {
     id: 'sample-session-merbabu-02',
+    hiker_id: 'HGR-309412',
     group_name: 'Kelompok Savana Merbabu-11 (Sampel)',
     ranger_name: 'Ranger Bima Wijaya',
     mountain_id: 'b8a1d7c0-4444-4000-8000-000000000004',
     mountain_name: 'Gunung Merbabu',
     trail_name: 'Selo',
+    entry_post: 'Pos Selo',
+    exit_post: 'Pos Selo',
     checkin_photo_url: null,
     descent_photo_url: null,
     checkin_analysis: null,
@@ -519,7 +699,7 @@ export const SAMPLE_PROTOTYPE_SESSIONS: GroupVerificationSession[] = [
       },
     ],
     descent_analysis: {
-      engine: 'Gemini Multimodal Vision (Sampel Simulasi)',
+      engine: 'Gemini Multimodal Vision (Sampel)',
       analyzed_at: '2026-11-22T14:00:00.000Z',
       recommended_status: 'Review',
       comparison_rows: [
@@ -558,7 +738,7 @@ export const SAMPLE_PROTOTYPE_SESSIONS: GroupVerificationSession[] = [
       ],
       extra_items_found: [],
       ai_explanation:
-        'Terdeteksi selisih -2 pada kategori bungkus makanan (food_wrapper): 4 dari 6 bungkus terlihat pada foto turun, sedangkan 2 kemasan lainnya belum ditemukan. Perlu konfirmasi fisik Ranger.',
+        'Terdeteksi selisih -2 pada kategori bungkus makanan: 4 dari 6 bungkus terlihat pada foto turun.',
       lighting_or_damage_flags: ['Selisih bungkus makanan (-2)', 'Kemasan kotor berlumpur terdeteksi'],
     },
     ai_recommended_status: 'Review',
@@ -571,11 +751,14 @@ export const SAMPLE_PROTOTYPE_SESSIONS: GroupVerificationSession[] = [
   },
   {
     id: 'sample-session-rinjani-03',
+    hiker_id: 'HGR-91A4C2',
     group_name: 'Kelompok Sembalun Clean-Up (Sampel)',
     ranger_name: 'Ranger Dian Lestari',
     mountain_id: 'b8a1d7c0-6666-4000-8000-000000000006',
     mountain_name: 'Gunung Rinjani',
     trail_name: 'Sembalun',
+    entry_post: 'Pos Sembalun',
+    exit_post: 'Pos Torean',
     checkin_photo_url: null,
     descent_photo_url: null,
     checkin_analysis: null,
@@ -615,7 +798,7 @@ export const SAMPLE_PROTOTYPE_SESSIONS: GroupVerificationSession[] = [
       },
     ],
     descent_analysis: {
-      engine: 'Gemini Multimodal Vision (Sampel Simulasi)',
+      engine: 'Gemini Multimodal Vision (Sampel)',
       analyzed_at: '2026-11-22T16:40:00.000Z',
       recommended_status: 'Plus-One',
       comparison_rows: [
@@ -676,13 +859,13 @@ export const SAMPLE_PROTOTYPE_SESSIONS: GroupVerificationSession[] = [
         },
       ],
       ai_explanation:
-        'Seluruh sampah bawaan awal kelompok kembali 100%, ditambah 6 item sampah ekstra (3 botol plastik, 2 bungkus makanan kotor, 1 tabung gas bekas) yang dipungut di jalur pendakian. Layak mendapat reward Plus-One.',
-      lighting_or_damage_flags: ['Sampah ekstra jalur (+6 item)', 'Kemasan kusam/gepeng terverifikasi'],
+        'Seluruh sampah bawaan awal kembali 100%, ditambah 6 item sampah ekstra yang dipungut di jalur Sembalun–Torean.',
+      lighting_or_damage_flags: ['Sampah ekstra jalur (+6 item)', 'Lintas Pos Sembalun → Torean'],
     },
     ai_recommended_status: 'Plus-One',
     final_status: 'Plus-One',
     ranger_decision: 'Verifikasi Reward Plus-One',
-    ranger_note: 'Kelompok membawa turun 1 kantong ekstra sampah jalur dari Pos 3 Sembalun.',
+    ranger_note: 'Kelompok membawa turun 1 kantong ekstra sampah jalur lintas Pos Torean.',
     is_sample: true,
     created_at: '2026-11-20T05:45:00.000Z',
     verified_at: '2026-11-22T16:45:00.000Z',

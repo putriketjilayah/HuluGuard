@@ -1,0 +1,117 @@
+{
+  "entities": {
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Profil publik pendaki atau petugas basecamp HuluGuard lintas gunung Indonesia (bebas PII sensitif).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID pemilik akun" },
+        "hikerId": { "type": "string", "description": "ID unik pendaki lintas gunung (mis. HGR-XXXXXX)" },
+        "displayName": { "type": "string", "description": "Nama tampilan pendaki atau petugas" },
+        "role": { "type": "string", "enum": ["PENDAKI", "PETUGAS"], "description": "Peran pengguna" },
+        "trustScore": { "type": "number", "description": "Skor Kepercayaan Pendaki (0.0 sampai 5.0)" },
+        "verifiedHikesCount": { "type": "integer", "description": "Jumlah pendakian terverifikasi selesai" },
+        "plusOneCount": { "type": "integer", "description": "Jumlah pendakian dengan reward Plus-One" },
+        "reviewViolationCount": { "type": "integer", "description": "Jumlah pelanggaran / selisih sampah" },
+        "bio": { "type": "string", "description": "Bio singkat pengguna" },
+        "postName": { "type": "string", "description": "Nama pos basecamp untuk petugas" },
+        "city": { "type": "string", "description": "Kota asal pendaki" },
+        "isDemo": { "type": "boolean", "description": "Penanda akun demo" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "trustScore", "verifiedHikesCount", "plusOneCount", "reviewViolationCount", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Data kontak privat pengguna (PII terisolasi, hanya dapat diakses pemilik akun).",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email" },
+        "phone": { "type": "string" },
+        "emergencyContact": { "type": "string" },
+        "notifyDiscrepancy": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "updatedAt"]
+    },
+    "HikeSession": {
+      "title": "HikeSession",
+      "description": "Sesi pendakian terintegrasi lintas pos (Naik Pos A, Turun Pos B) dengan data logistik sampah dan verifikasi petugas.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "hikerId": { "type": "string" },
+        "groupName": { "type": "string" },
+        "mountainId": { "type": "string" },
+        "mountainName": { "type": "string" },
+        "trailName": { "type": "string" },
+        "entryPost": { "type": "string", "description": "Pos masuk saat pendaki check-in naik" },
+        "exitPost": { "type": "string", "description": "Pos keluar saat pendaki verifikasi turun" },
+        "expeditionStage": {
+          "type": "string",
+          "enum": ["DRAFT_CHECKIN", "QR_CHECKIN_ISSUED", "ACTIVE_HIKING", "DESCENT_ANALYZED", "CLEARED"]
+        },
+        "checkinCode": { "type": "string" },
+        "descentCode": { "type": "string" },
+        "aiRecommendedStatus": { "type": "string", "enum": ["Match", "Review", "Plus-One"] },
+        "finalStatus": { "type": "string", "enum": ["Match", "Review", "Plus-One"] },
+        "rangerDecision": { "type": "string" },
+        "rangerName": { "type": "string" },
+        "rangerNote": { "type": "string" },
+        "checkinVerifiedAt": { "type": "string" },
+        "clearedAt": { "type": "string" },
+        "sessionPayloadJson": { "type": "string", "description": "Serialisasi daftar item, foto terkompresi ringkas, dan baris perbandingan" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "hikerId", "groupName", "mountainName", "entryPost", "expeditionStage", "finalStatus", "sessionPayloadJson", "createdAt", "updatedAt"]
+    },
+    "CommunityPost": {
+      "title": "CommunityPost",
+      "description": "Postingan kondisi jalur, aksi bersih gunung, tips zero-waste, dan pengumuman resmi basecamp.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "authorUid": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorRole": { "type": "string", "enum": ["PENDAKI", "PETUGAS"] },
+        "authorHikerId": { "type": "string" },
+        "authorTrustScore": { "type": "number" },
+        "kind": { "type": "string", "enum": ["post", "announcement"] },
+        "tag": {
+          "type": "string",
+          "enum": ["Info Jalur", "Aksi Bersih Gunung", "Tips Zero-Waste", "Pengumuman Basecamp"]
+        },
+        "mountainName": { "type": "string" },
+        "trailName": { "type": "string" },
+        "content": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "supporterUids": { "type": "array", "items": { "type": "string" } },
+        "pinned": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "authorUid", "authorName", "authorRole", "kind", "tag", "mountainName", "content", "supporterUids", "pinned", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "Profil publik pendaki/petugas untuk skor kepercayaan dan papan apresiasi"
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Data kontak privat pendaki/petugas (terisolasi dari pembacaan publik)"
+    },
+    "/hikes/{hikeId}": {
+      "schema": { "$ref": "#/entities/HikeSession" },
+      "description": "Data pendakian lintas gunung & lintas pos basecamp"
+    },
+    "/community_posts/{postId}": {
+      "schema": { "$ref": "#/entities/CommunityPost" },
+      "description": "Linimasa komunitas pendaki dan pengumuman resmi basecamp"
+    }
+  }
+}

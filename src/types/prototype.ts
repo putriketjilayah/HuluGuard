@@ -22,11 +22,25 @@ export type PrototypeRoleView = 'basecamp_mobile' | 'manager_desktop';
 
 export type PrototypeUserRole = 'PENDAKI' | 'PETUGAS';
 
-export type HikerBottomTab = 'dashboard' | 'riwayat' | 'pengaturan' | 'profil';
+export type HikerBottomTab = 'dashboard' | 'riwayat' | 'komunitas' | 'pengaturan' | 'profil';
+export type OfficerTab = 'beranda' | 'antrean' | 'komunitas' | 'summary' | 'profil';
+
+export type TrustScoreBand = 'trusted' | 'attention' | 'priority';
+
+export interface TrustScoreSummary {
+  score: number;
+  verifiedHikesCount: number;
+  plusOneCount: number;
+  reviewViolationCount: number;
+  isNewHiker: boolean;
+  band: TrustScoreBand;
+  label: string;
+}
 
 export interface PrototypeAuthSession {
   role: PrototypeUserRole;
   user_id: string;
+  firebase_uid?: string;
   hiker_id?: string;
   display_name: string;
   email: string;
@@ -36,6 +50,10 @@ export interface PrototypeAuthSession {
   emergency_contact?: string;
   post_name?: string;
   notify_discrepancy?: boolean;
+  trust_score?: number;
+  verified_hikes_count?: number;
+  plus_one_count?: number;
+  review_violation_count?: number;
   token: string;
   is_demo: boolean;
   logged_in_at: string;
@@ -43,6 +61,7 @@ export interface PrototypeAuthSession {
 
 export interface PrototypeRegisteredUser {
   id: string;
+  firebase_uid?: string;
   hiker_id?: string;
   role: PrototypeUserRole;
   name: string;
@@ -54,6 +73,10 @@ export interface PrototypeRegisteredUser {
   emergency_contact?: string;
   post_name?: string;
   notify_discrepancy?: boolean;
+  trust_score?: number;
+  verified_hikes_count?: number;
+  plus_one_count?: number;
+  review_violation_count?: number;
   is_demo?: boolean;
   created_at: string;
 }
@@ -76,7 +99,7 @@ export interface ExpectedWasteEntry {
   category: WasteCategoryId;
   item_label: string;
   quantity: number;
-  confidence: number; // 0..1 from Gemini Vision (1.0 when manually added)
+  confidence: number;
   visual_notes: string;
   manual_adjusted?: boolean;
 }
@@ -85,7 +108,7 @@ export interface ExcludedReusableGear {
   id: string;
   item_name: string;
   quantity: number;
-  confidence: number; // 0..1
+  confidence: number;
   reason: string;
 }
 
@@ -101,8 +124,8 @@ export interface DescentComparisonRow {
   category: WasteCategoryId;
   expected_qty: number;
   descent_detected_qty: number;
-  difference: number; // descent_detected_qty - expected_qty
-  confidence: number; // 0..1
+  difference: number;
+  confidence: number;
   condition_notes: string;
 }
 
@@ -126,6 +149,7 @@ export interface DescentVisionAnalysis {
 
 export interface GroupVerificationSession {
   id: string;
+  owner_uid?: string;
   hiker_id?: string;
   hiker_email?: string;
   group_name: string;
@@ -133,6 +157,8 @@ export interface GroupVerificationSession {
   mountain_id: string;
   mountain_name: string;
   trail_name: string;
+  entry_post?: string;
+  exit_post?: string;
   expedition_stage?: ExpeditionLifecycleStage;
   checkin_code?: string;
   descent_code?: string;
@@ -158,4 +184,41 @@ export interface GroupVerificationSession {
   is_sample: boolean;
   created_at: string;
   verified_at: string;
+}
+
+export type CommunityPostKind = 'post' | 'announcement';
+export type CommunityPostTag =
+  | 'Info Jalur'
+  | 'Aksi Bersih Gunung'
+  | 'Tips Zero-Waste'
+  | 'Pengumuman Basecamp';
+
+export interface CommunityPost {
+  id: string;
+  author_uid: string;
+  author_name: string;
+  author_role: PrototypeUserRole;
+  author_hiker_id?: string;
+  author_trust_score?: number;
+  kind: CommunityPostKind;
+  tag: CommunityPostTag;
+  mountain_name: string;
+  trail_name?: string;
+  content: string;
+  photo_url?: string;
+  supporter_uids: string[];
+  pinned: boolean;
+  pending_sync?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StewardLeaderboardEntry {
+  uid: string;
+  hiker_id: string;
+  display_name: string;
+  city: string;
+  trust_score: number;
+  plus_one_count: number;
+  verified_hikes_count: number;
 }

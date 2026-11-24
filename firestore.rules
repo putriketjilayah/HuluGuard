@@ -1,0 +1,238 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // =========================================================================
+    // Helper Functions
+    // =========================================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && !id.matches('.*[/\\\\].*');
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidTimestampString(val) {
+      return val is string && val.size() >= 18 && val.size() <= 40;
+    }
+
+    function callerRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isOfficer() {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && callerRole() == 'PETUGAS';
+    }
+
+    function isValidUserPublicProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'role', 'trustScore',
+          'verifiedHikesCount', 'plusOneCount', 'reviewViolationCount',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'hikerId', 'displayName', 'role', 'trustScore',
+          'verifiedHikesCount', 'plusOneCount', 'reviewViolationCount',
+          'bio', 'postName', 'city', 'isDemo', 'createdAt', 'updatedAt'
+        ])
+        && data.uid == userId
+        && isValidString(data.displayName, 1, 120)
+        && data.role in ['PENDAKI', 'PETUGAS']
+        && data.trustScore is number && data.trustScore >= 0 && data.trustScore <= 5
+        && data.verifiedHikesCount is int && data.verifiedHikesCount >= 0 && data.verifiedHikesCount <= 10000
+        && data.plusOneCount is int && data.plusOneCount >= 0 && data.plusOneCount <= 10000
+        && data.reviewViolationCount is int && data.reviewViolationCount >= 0 && data.reviewViolationCount <= 10000
+        && (!('hikerId' in data) || isValidString(data.hikerId, 0, 40))
+        && (!('bio' in data) || isValidString(data.bio, 0, 220))
+        && (!('postName' in data) || isValidString(data.postName, 0, 120))
+        && (!('city' in data) || isValidString(data.city, 0, 120))
+        && (!('isDemo' in data) || data.isDemo is bool)
+        && isValidTimestampString(data.createdAt)
+        && isValidTimestampString(data.updatedAt);
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['email', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'phone', 'emergencyContact', 'notifyDiscrepancy', 'updatedAt'])
+        && isValidString(data.email, 3, 180)
+        && (!('phone' in data) || isValidString(data.phone, 0, 40))
+        && (!('emergencyContact' in data) || isValidString(data.emergencyContact, 0, 180))
+        && (!('notifyDiscrepancy' in data) || data.notifyDiscrepancy is bool)
+        && isValidTimestampString(data.updatedAt);
+    }
+
+    function isValidHikeSession(data, hikeId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'hikerId', 'groupName', 'mountainName',
+          'entryPost', 'expeditionStage', 'finalStatus',
+          'sessionPayloadJson', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'hikerId', 'groupName', 'mountainId', 'mountainName',
+          'trailName', 'entryPost', 'exitPost', 'expeditionStage',
+          'checkinCode', 'descentCode', 'aiRecommendedStatus', 'finalStatus',
+          'rangerDecision', 'rangerName', 'rangerNote', 'checkinVerifiedAt',
+          'clearedAt', 'sessionPayloadJson', 'createdAt', 'updatedAt'
+        ])
+        && data.id == hikeId
+        && isValidString(data.ownerUid, 1, 128)
+        && isValidString(data.hikerId, 1, 40)
+        && isValidString(data.groupName, 1, 120)
+        && isValidString(data.mountainName, 1, 120)
+        && isValidString(data.entryPost, 1, 120)
+        && data.expeditionStage in ['DRAFT_CHECKIN', 'QR_CHECKIN_ISSUED', 'ACTIVE_HIKING', 'DESCENT_ANALYZED', 'CLEARED']
+        && data.finalStatus in ['Match', 'Review', 'Plus-One']
+        && isValidString(data.sessionPayloadJson, 2, 650000)
+        && (!('mountainId' in data) || isValidString(data.mountainId, 0, 128))
+        && (!('trailName' in data) || isValidString(data.trailName, 0, 120))
+        && (!('exitPost' in data) || isValidString(data.exitPost, 0, 120))
+        && (!('checkinCode' in data) || isValidString(data.checkinCode, 0, 40))
+        && (!('descentCode' in data) || isValidString(data.descentCode, 0, 40))
+        && (!('aiRecommendedStatus' in data) || data.aiRecommendedStatus in ['Match', 'Review', 'Plus-One'])
+        && (!('rangerDecision' in data) || isValidString(data.rangerDecision, 0, 80))
+        && (!('rangerName' in data) || isValidString(data.rangerName, 0, 120))
+        && (!('rangerNote' in data) || isValidString(data.rangerNote, 0, 500))
+        && (!('checkinVerifiedAt' in data) || isValidString(data.checkinVerifiedAt, 0, 64))
+        && (!('clearedAt' in data) || isValidString(data.clearedAt, 0, 64))
+        && isValidTimestampString(data.createdAt)
+        && isValidTimestampString(data.updatedAt);
+    }
+
+    function isValidCommunityPost(data, postId) {
+      return data.keys().hasAll([
+          'id', 'authorUid', 'authorName', 'authorRole', 'kind', 'tag',
+          'mountainName', 'content', 'supporterUids', 'pinned', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'authorUid', 'authorName', 'authorRole', 'authorHikerId',
+          'authorTrustScore', 'kind', 'tag', 'mountainName', 'trailName',
+          'content', 'photoUrl', 'supporterUids', 'pinned', 'createdAt', 'updatedAt'
+        ])
+        && data.id == postId
+        && isValidString(data.authorUid, 1, 128)
+        && isValidString(data.authorName, 1, 120)
+        && data.authorRole in ['PENDAKI', 'PETUGAS']
+        && data.kind in ['post', 'announcement']
+        && data.tag in ['Info Jalur', 'Aksi Bersih Gunung', 'Tips Zero-Waste', 'Pengumuman Basecamp']
+        && isValidString(data.mountainName, 1, 120)
+        && isValidString(data.content, 1, 1500)
+        && (!('authorHikerId' in data) || isValidString(data.authorHikerId, 0, 40))
+        && (!('authorTrustScore' in data) || (data.authorTrustScore is number && data.authorTrustScore >= 0 && data.authorTrustScore <= 5))
+        && (!('trailName' in data) || isValidString(data.trailName, 0, 120))
+        && (!('photoUrl' in data) || isValidString(data.photoUrl, 0, 350000))
+        && data.supporterUids is list && data.supporterUids.size() <= 500
+        && data.pinned is bool
+        && isValidTimestampString(data.createdAt)
+        && isValidTimestampString(data.updatedAt);
+    }
+
+    // =========================================================================
+    // Collections
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isAuthenticated() && isValidId(userId);
+      allow list: if isAuthenticated();
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserPublicProfile(request.resource.data, userId);
+      allow update: if isValidId(userId)
+        && isValidUserPublicProfile(request.resource.data, userId)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && (
+          (isOwner(userId) && request.resource.data.role == resource.data.role)
+          || (
+            isOfficer()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'trustScore', 'verifiedHikesCount', 'plusOneCount', 'reviewViolationCount', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /private/{docId} {
+        allow get, list: if isOwner(userId) && isValidId(userId) && isValidId(docId);
+        allow create, update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(docId)
+          && isValidUserPrivateInfo(request.resource.data);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(docId);
+      }
+    }
+
+    match /hikes/{hikeId} {
+      allow get: if isAuthenticated() && isValidId(hikeId) && (
+        resource.data.ownerUid == request.auth.uid || isOfficer()
+      );
+      allow list: if isAuthenticated() && (
+        resource.data.ownerUid == request.auth.uid || isOfficer()
+      );
+      allow create: if isAuthenticated()
+        && isValidId(hikeId)
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.expeditionStage != 'CLEARED'
+        && isValidHikeSession(request.resource.data, hikeId);
+      allow update: if isAuthenticated()
+        && isValidId(hikeId)
+        && isValidHikeSession(request.resource.data, hikeId)
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && (
+          (
+            resource.data.ownerUid == request.auth.uid
+            && resource.data.expeditionStage != 'CLEARED'
+            && request.resource.data.expeditionStage != 'CLEARED'
+          )
+          || isOfficer()
+        );
+      allow delete: if isAuthenticated()
+        && isValidId(hikeId)
+        && resource.data.ownerUid == request.auth.uid
+        && resource.data.expeditionStage != 'CLEARED';
+    }
+
+    match /community_posts/{postId} {
+      allow get, list: if isAuthenticated() && isValidId(postId);
+      allow create: if isAuthenticated()
+        && isValidId(postId)
+        && request.resource.data.authorUid == request.auth.uid
+        && (
+          request.resource.data.kind == 'post'
+          || (request.resource.data.kind == 'announcement' && isOfficer())
+        )
+        && isValidCommunityPost(request.resource.data, postId);
+      allow update: if isAuthenticated()
+        && isValidId(postId)
+        && isValidCommunityPost(request.resource.data, postId)
+        && request.resource.data.authorUid == resource.data.authorUid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && (
+          resource.data.authorUid == request.auth.uid
+          || isOfficer()
+          || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['supporterUids', 'updatedAt'])
+        );
+      allow delete: if isAuthenticated()
+        && isValidId(postId)
+        && (resource.data.authorUid == request.auth.uid || isOfficer());
+    }
+
+    // Health check document for testConnection()
+    match /test/connection {
+      allow get: if isAuthenticated();
+    }
+
+    // Default-Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

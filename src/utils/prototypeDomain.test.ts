@@ -3,6 +3,8 @@ import test from 'node:test';
 import {
   aggregateManagerDashboardStats,
   buildDiscrepancyHighlights,
+  computeHikerTrustScore,
+  getTrustScoreBand,
   mapDecisionToFinalStatus,
   normalizeCategoryId,
   recomputeComparisonRows,
@@ -270,3 +272,65 @@ test('resolveLocalPrototypeAuth auto-registers unknown login, supports signup wi
   assert.equal(updated.bio, 'Pendaki tektok siap bawa turun semua sampah');
   assert.equal(updated.emergency_contact, 'Ibu Sari · 081299988877');
 });
+
+test('computeHikerTrustScore and getTrustScoreBand compute Gojek-style 0.0-5.0 ratings and bands accurately', () => {
+  const newSummary = computeHikerTrustScore([], false);
+  assert.equal(newSummary.score, 5.0);
+  assert.equal(newSummary.isNewHiker, true);
+  assert.equal(newSummary.band, 'trusted');
+
+  const demoSummary = computeHikerTrustScore([], true);
+  assert.equal(demoSummary.score, 4.9);
+  assert.equal(demoSummary.verifiedHikesCount, 12);
+  assert.equal(demoSummary.plusOneCount, 3);
+  assert.equal(demoSummary.isNewHiker, false);
+
+  const baseSession = SAMPLE_PROTOTYPE_SESSIONS[0];
+  const liveViolations = Array.from({ length: 4 }).map((_, i) => ({
+    ...baseSession,
+    id: `viol-${i}`,
+    is_sample: false,
+    expedition_stage: 'CLEARED' as const,
+    final_status: 'Review' as const,
+  }));
+  // Starts at 5.0, 4 violations * -0.5 = 3.0 -> attention band
+  const attentionSummary = computeHikerTrustScore(liveViolations, false);
+  assert.equal(attentionSummary.score, 3.0);
+  assert.equal(attentionSummary.reviewViolationCount, 4);
+  assert.equal(attentionSummary.band, 'attention');
+
+  // Adding 1 more violation drops to 2.5 -> priority band
+  const prioritySummary = computeHikerTrustScore(
+    [
+      ...liveViolations,
+      {
+        ...baseSession,
+        id: 'viol-4',
+        is_sample: false,
+        expedition_stage: 'CLEARED' as const,
+        final_status: 'Review' as const,
+      },
+    ],
+    false
+  );
+  assert.equal(prioritySummary.score, 2.5);
+  assert.equal(prioritySummary.band, 'priority');
+
+  // Verify getTrustScoreBand labels
+  assert.equal(getTrustScoreBand(4.8, false).band, 'trusted');
+  assert.equal(getTrustScoreBand(3.6, false).band, 'attention');
+  assert.equal(getTrustScoreBand(2.2, false).band, 'priority');
+});
+
+test('SAMPLE_PROTOTYPE_SESSIONS include cross-trail entry_post and exit_post continuity fields', () => {
+  const gede = SAMPLE_PROTOTYPE_SESSIONS.find((s) => s.id === 'sample-session-gede-01');
+  assert.ok(gede);
+  assert.equal(gede.entry_post, 'Pos Cibodas');
+  assert.equal(gede.exit_post, 'Pos Gunung Putri');
+
+  const rinjani = SAMPLE_PROTOTYPE_SESSIONS.find((s) => s.id === 'sample-session-rinjani-03');
+  assert.ok(rinjani);
+  assert.equal(rinjani.entry_post, 'Pos Sembalun');
+  assert.equal(rinjani.exit_post, 'Pos Torean');
+});
+

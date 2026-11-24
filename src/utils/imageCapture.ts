@@ -5,16 +5,17 @@ export interface CompressedImageResult {
   sizeBytes: number;
 }
 
-const MAX_LONGEST_EDGE = 1280;
+const DEFAULT_MAX_WIDTH = 1024;
+const DEFAULT_JPEG_QUALITY = 0.75;
 
 /**
  * Compresses an uploaded/captured image file locally on the device
- * so its longest edge never exceeds 1280px. Never uploads to any server.
+ * (max longest edge 1024px, JPEG quality 0.75) for fast & lightweight Gemini Vision analysis.
  */
 export async function compressImageFile(
   file: File,
-  maxLongestEdge = MAX_LONGEST_EDGE,
-  quality = 0.82
+  maxLongestEdge = DEFAULT_MAX_WIDTH,
+  quality = DEFAULT_JPEG_QUALITY
 ): Promise<CompressedImageResult> {
   const objectUrl = URL.createObjectURL(file);
   try {
@@ -41,10 +42,32 @@ export async function compressImageFile(
 }
 
 /**
- * Generates a clean offline sample image (max 1280px) representing either
- * hiking logistics items or carried-down waste items for Demo Mode testing
- * on devices without a physical camera.
+ * Re-encodes a data URL to compact JPEG (e.g. 640px / quality 0.62) so
+ * cloud Firestore documents safely remain well below the 1MB limit.
  */
+export async function compressDataUrlForCloud(
+  dataUrl: string,
+  maxLongestEdge = 640,
+  quality = 0.62
+): Promise<string> {
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) return dataUrl;
+  try {
+    const img = await loadImage(dataUrl);
+    const scale = Math.min(1, maxLongestEdge / Math.max(img.width, img.height));
+    const width = Math.max(1, Math.round(img.width * scale));
+    const height = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return dataUrl;
+    ctx.drawImage(img, 0, 0, width, height);
+    return canvas.toDataURL('image/jpeg', quality);
+  } catch {
+    return dataUrl;
+  }
+}
+
 export function createDemoStagePhoto(
   stage: 'LOGISTICS' | 'DESCENT',
   variantIndex: number
@@ -59,16 +82,13 @@ export function createDemoStagePhoto(
     return { dataUrl: '', width, height, sizeBytes: 0 };
   }
 
-  // Quiet Mountain flat-lay backdrop
   ctx.fillStyle = stage === 'LOGISTICS' ? '#EAE9DD' : '#E5E1D4';
   ctx.fillRect(0, 0, width, height);
 
-  // Subtle fabric mat grid
   ctx.strokeStyle = 'rgba(38, 63, 53, 0.08)';
   ctx.lineWidth = 2;
   ctx.strokeRect(48, 48, width - 96, height - 96);
 
-  // Draw stylized physical items aligned with deterministic demo detections
   const drawBottle = (x: number, y: number, w: number, h: number, tint: string) => {
     ctx.fillStyle = tint;
     ctx.fillRect(x, y + h * 0.16, w, h * 0.84);
@@ -109,46 +129,7 @@ export function createDemoStagePhoto(
     drawPacket(700, 170, 150, 200, '#C8BCA7');
   }
 
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
-  return {
-    dataUrl,
-    width,
-    height,
-    sizeBytes: estimateDataUrlBytes(dataUrl),
-  };
-}
-
-export function createDemoHotspotPhoto(): CompressedImageResult {
-  const width = 960;
-  const height = 640;
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    return { dataUrl: '', width, height, sizeBytes: 0 };
-  }
-
-  // Forest trail & stream bank backdrop
-  ctx.fillStyle = '#D7DFD4';
-  ctx.fillRect(0, 0, width, height);
-  ctx.fillStyle = '#B7C4B4';
-  ctx.fillRect(0, 340, width, 300);
-  // Stream edge
-  ctx.fillStyle = '#92ACB2';
-  ctx.fillRect(0, 460, width, 180);
-
-  // Stylized litter pile near stream edge
-  ctx.fillStyle = '#C99E76';
-  ctx.fillRect(260, 300, 140, 100);
-  ctx.fillStyle = '#E8E5D9';
-  ctx.fillRect(380, 330, 95, 70);
-  ctx.fillStyle = '#8FA69A';
-  ctx.fillRect(465, 290, 55, 115);
-  ctx.fillStyle = '#8C623D';
-  ctx.fillRect(320, 385, 190, 48);
-
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
   return {
     dataUrl,
     width,

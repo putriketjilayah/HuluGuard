@@ -1,8 +1,9 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MOUNTAIN_REGISTRY } from './src/constants/mountains.ts';
@@ -523,6 +524,7 @@ function requireOfficerAuth(
 
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
   const PORT = Number(process.env.PORT) || 3000;
   const isProduction = process.env.NODE_ENV === 'production';
 
@@ -1289,8 +1291,7 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // Gemini Multimodal Vision API Proxy (Semifinal Prototype)
   // ---------------------------------------------------------------------------
-  const GEMINI_VISION_MODEL = 'gemini-4-hydrogen';
-  const GEMINI_VISION_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+  const GEMINI_VISION_MODEL = 'gemini-2.5-flash';
   const WASTE_CAT_ORDER: WasteCategoryId[] = [
     'plastic_bottle',
     'food_wrapper',
@@ -1385,7 +1386,7 @@ async function startServer() {
 
   function isTransientVisionError(err: unknown): boolean {
     const msg = err instanceof Error ? err.message : String(err);
-    return /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|quota|500|INTERNAL|ECONNRESET|ETIMEDOUT|temporarily unavailable/i.test(
+    return /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|quota|500|INTERNAL|ECONNRESET|ETIMEDOUT|fetch failed|temporarily unavailable/i.test(
       msg
     );
   }
@@ -1399,33 +1400,31 @@ async function startServer() {
       responseSchema: Record<string, unknown>;
     }
   ) {
-    const attempts: Array<{ model: string; delayMs: number; useLowThinking: boolean }> = [
-      { model: GEMINI_VISION_MODEL, delayMs: 0, useLowThinking: true },
-      { model: GEMINI_VISION_FALLBACK_MODEL, delayMs: 400, useLowThinking: false },
-      { model: GEMINI_VISION_FALLBACK_MODEL, delayMs: 1200, useLowThinking: false },
-    ];
-
+    const retryDelaysMs = [0, 1800];
     let lastError: unknown;
-    for (const step of attempts) {
-      if (step.delayMs > 0) {
-        await new Promise((r) => setTimeout(r, step.delayMs));
+
+    for (let i = 0; i < retryDelaysMs.length; i += 1) {
+      if (retryDelaysMs[i] > 0) {
+        await new Promise((r) => setTimeout(r, retryDelaysMs[i]));
       }
       try {
         const response = await ai.models.generateContent({
-          model: step.model,
+          model: GEMINI_VISION_MODEL,
           contents: params.contents,
           config: {
             seed: 42,
-            ...(step.useLowThinking
-              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-              : { temperature: 0.1 }),
+            temperature: 0.1,
             responseMimeType: 'application/json',
             responseSchema: params.responseSchema,
           },
         });
-        return { response, modelUsed: step.model };
+        return { response, modelUsed: GEMINI_VISION_MODEL };
       } catch (err) {
         lastError = err;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        console.error(
+          `[HuluGuard Gemini Vision] Attempt ${i + 1}/${retryDelaysMs.length} (${GEMINI_VISION_MODEL}) failed: ${errMsg.slice(0, 280)}`
+        );
         if (!isTransientVisionError(err)) {
           throw err;
         }
@@ -1434,37 +1433,47 @@ async function startServer() {
     throw lastError;
   }
 
-  function mapGeminiErrorResponse(err: unknown): { status: number; message: string } {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (/403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(msg)) {
+  function mapGeminiErrorResponse(err: unknown): {
+    status: number;
+    message: string;
+    debugDetail: string;
+  } {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const debugDetail = `${GEMINI_VISION_MODEL}: ${rawMsg.replace(/\s+/g, ' ').slice(0, 240)}`;
+    if (/403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(rawMsg)) {
       return {
         status: 403,
         message: 'Akses layanan analisis foto ditolak atau kunci API server belum valid.',
+        debugDetail,
       };
     }
-    if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+    if (/429|RESOURCE_EXHAUSTED|quota/i.test(rawMsg)) {
       return {
         status: 429,
         message:
-          'Kuota pemindaian otomatis server sedang penuh atau batas harian tercapai. Tunggu beberapa saat lalu ketuk Periksa Ulang, atau tambah item secara manual di bawah.',
+          'Batas antrean permintaan pemindaian sedang penuh. Tunggu sebentar lalu ketuk Periksa Ulang, atau tambah item secara manual di bawah.',
+        debugDetail,
       };
     }
     if (isTransientVisionError(err)) {
       return {
         status: 503,
         message:
-          'Server analisis foto sedang mengalami lonjakan antrean sementara. Tunggu beberapa detik lalu ketuk Periksa Ulang.',
+          'Koneksi ke server analisis foto sedang padat. Ketuk Periksa Ulang beberapa detik lagi, atau lanjutkan input item manual di bawah.',
+        debugDetail,
       };
     }
-    if (/404|NOT_FOUND/i.test(msg)) {
+    if (/404|NOT_FOUND/i.test(rawMsg)) {
       return {
         status: 502,
-        message: 'Layanan analisis foto tidak tersedia sementara.',
+        message: 'Layanan analisis foto tidak tersedia sementara. Silakan input item manual di bawah.',
+        debugDetail,
       };
     }
     return {
       status: 502,
-      message: 'Gagal memproses foto. Pastikan foto jelas lalu coba lagi.',
+      message: 'Gagal memproses foto otomatis. Kamu tetap dapat menambah atau mengoreksi item di bawah.',
+      debugDetail,
     };
   }
 
@@ -1667,7 +1676,11 @@ async function startServer() {
       });
     } catch (err) {
       const mapped = mapGeminiErrorResponse(err);
-      res.status(mapped.status).json({ ok: false, message: mapped.message });
+      res.status(mapped.status).json({
+        ok: false,
+        message: mapped.message,
+        debugDetail: mapped.debugDetail,
+      });
     }
   });
 
@@ -1895,7 +1908,11 @@ async function startServer() {
       });
     } catch (err) {
       const mapped = mapGeminiErrorResponse(err);
-      res.status(mapped.status).json({ ok: false, message: mapped.message });
+      res.status(mapped.status).json({
+        ok: false,
+        message: mapped.message,
+        debugDetail: mapped.debugDetail,
+      });
     }
   });
 
@@ -1968,6 +1985,8 @@ async function startServer() {
         typeof body.mountain_name === 'string' ? body.mountain_name.trim().slice(0, 120) : '',
       trail_name:
         typeof body.trail_name === 'string' ? body.trail_name.trim().slice(0, 120) : '',
+      entry_post: sanitizeText(body.entry_post, 120) ?? undefined,
+      exit_post: sanitizeText(body.exit_post, 120) ?? undefined,
       expedition_stage: validStage(body.expedition_stage),
       checkin_code: sanitizeText(body.checkin_code, 32) ?? undefined,
       descent_code: sanitizeText(body.descent_code, 32) ?? undefined,
@@ -2090,10 +2109,48 @@ async function startServer() {
 
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: hmrDisabled ? false : { server: httpServer },
+        ws: hmrDisabled ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
+    if (hmrDisabled) {
+      app.get('/@vite/client', (_req: Request, res: Response) => {
+        res.type('application/javascript').send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return { accept(){}, dispose(){}, prune(){}, invalidate(){}, decline(){}, on(){}, off(){}, send(){} };
+}
+export function injectQuery(url) {
+  return url;
+}
+`);
+      });
+    }
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
@@ -2108,7 +2165,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`HuluGuard server running at http://0.0.0.0:${PORT}`);
   });
 }

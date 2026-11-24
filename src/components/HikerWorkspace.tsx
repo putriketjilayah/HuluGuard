@@ -27,8 +27,10 @@ import {
   RefreshCw,
   Settings,
   Shield,
+  Star,
   Trash2,
   User,
+  Users,
   Wifi,
   WifiOff,
   X,
@@ -40,6 +42,8 @@ import {
 } from '../services/geminiVisionService';
 import type {
   CheckinVisionAnalysis,
+  CommunityPost,
+  CommunityPostTag,
   ExcludedReusableGear,
   ExpectedWasteEntry,
   ExpeditionLifecycleStage,
@@ -47,6 +51,7 @@ import type {
   HikerBottomTab,
   PrototypeAuthSession,
   PrototypeNotification,
+  StewardLeaderboardEntry,
   VerificationStatus,
   WasteCategoryId,
 } from '../types/prototype';
@@ -56,6 +61,8 @@ import {
   WASTE_CATEGORIES,
   WASTE_CATEGORY_META,
   buildDiscrepancyHighlights,
+  computeHikerTrustScore,
+  getTrustScoreBand,
   sumExpectedByCategory,
 } from '../utils/prototypeDomain';
 import {
@@ -63,7 +70,9 @@ import {
   buildDescentQrPayload,
   generateHikerUniqueId,
 } from '../utils/prototypeQr';
+import { CommunityWorkspaceTab } from './CommunityWorkspaceTab';
 import { HikerCameraModal } from './HikerCameraModal';
+import { HuluGuardLogo } from './HuluGuardLogo';
 import { PrototypeQrCard } from './PrototypeQrCard';
 
 interface HikerWorkspaceProps {
@@ -71,6 +80,8 @@ interface HikerWorkspaceProps {
   savedLiveSessions: GroupVerificationSession[];
   isOnline: boolean;
   notifications: PrototypeNotification[];
+  communityPosts: CommunityPost[];
+  stewardsLeaderboard: StewardLeaderboardEntry[];
   onMarkAllNotificationsRead: () => Promise<void>;
   onUpsertSession: (session: GroupVerificationSession) => Promise<void>;
   onAddNotification: (notif: PrototypeNotification) => Promise<void>;
@@ -81,6 +92,15 @@ interface HikerWorkspaceProps {
     city?: string;
     emergency_contact?: string;
   }) => Promise<void>;
+  onCreateCommunityPost: (params: {
+    tag: CommunityPostTag;
+    mountain_name: string;
+    trail_name?: string;
+    content: string;
+    photo_url?: string;
+    pinned?: boolean;
+  }) => Promise<void>;
+  onToggleCommunitySupport: (post: CommunityPost) => Promise<void>;
   onClearCompletedPhotos: () => Promise<number>;
   onDeleteAccount: () => Promise<void>;
   onLogout: () => void;
@@ -168,10 +188,14 @@ export function HikerWorkspace({
   savedLiveSessions,
   isOnline,
   notifications,
+  communityPosts,
+  stewardsLeaderboard,
   onMarkAllNotificationsRead,
   onUpsertSession,
   onAddNotification,
   onUpdateProfile,
+  onCreateCommunityPost,
+  onToggleCommunitySupport,
   onClearCompletedPhotos,
   onDeleteAccount,
   onLogout,
@@ -179,6 +203,7 @@ export function HikerWorkspace({
   const [activeTab, setActiveTab] = useState<HikerBottomTab>('dashboard');
   const [inDocumentationFlow, setInDocumentationFlow] = useState(false);
   const [docStep, setDocStep] = useState<DocumentationStep>(1);
+  const [exitPostBySession, setExitPostBySession] = useState<Record<string, string>>({});
 
   // Notification drawer state
   const [showNotificationsDrawer, setShowNotificationsDrawer] = useState(false);
@@ -385,20 +410,19 @@ export function HikerWorkspace({
     [hikerNotifications]
   );
 
-  // Clean metrics: non-demo accounts start cleanly at 0 Pendakian, 0,0 kg
+  const trustSummary = useMemo(
+    () => computeHikerTrustScore(hikerLiveSessions, authSession.is_demo),
+    [hikerLiveSessions, authSession.is_demo]
+  );
+
+  const trustBandInfo = useMemo(
+    () => getTrustScoreBand(trustSummary.score, trustSummary.isNewHiker),
+    [trustSummary.score, trustSummary.isNewHiker]
+  );
+
   const totalHikesCount = authSession.is_demo
     ? 12 + hikerLiveSessions.length
     : hikerLiveSessions.length;
-
-  const liveWasteKg = useMemo(() => {
-    const itemCount = hikerLiveSessions.reduce(
-      (sum, s) =>
-        sum +
-        s.expected_waste_list.reduce((acc, item) => acc + Math.max(0, item.quantity), 0),
-      0
-    );
-    return authSession.is_demo ? 8.4 + itemCount * 0.12 : itemCount * 0.12;
-  }, [authSession.is_demo, hikerLiveSessions]);
 
   const monthlyActivity = useMemo(() => {
     if (authSession.is_demo) {
@@ -439,7 +463,7 @@ export function HikerWorkspace({
 
   const earnedBadges = useMemo(() => {
     const hasFirstHike = totalHikesCount >= 1;
-    const has5Kg = liveWasteKg >= 5;
+    const hasPlusOne = trustSummary.plusOneCount >= 1;
     const has10Hikes = totalHikesCount >= 10;
     return [
       {
@@ -451,8 +475,8 @@ export function HikerWorkspace({
       },
       {
         title: 'Sahabat alam',
-        desc: '5 kg terkumpul',
-        earned: has5Kg,
+        desc: 'Aksi Plus-One',
+        earned: hasPlusOne,
         icon: Leaf,
         bgClass: 'bg-[#E8F0E4]',
       },
@@ -464,7 +488,7 @@ export function HikerWorkspace({
         bgClass: 'bg-[#F0F4ED]',
       },
     ];
-  }, [totalHikesCount, liveWasteKg]);
+  }, [totalHikesCount, trustSummary.plusOneCount]);
 
   const earnedBadgeCount = earnedBadges.filter((b) => b.earned).length;
 
@@ -564,8 +588,13 @@ export function HikerWorkspace({
       issuedAt: checkinAnalysis?.analyzed_at ?? now,
     });
 
+    const entryPostLabel = resolvedTrailName.toLowerCase().startsWith('pos')
+      ? resolvedTrailName
+      : `Pos ${resolvedTrailName}`;
+
     const record: GroupVerificationSession = {
       id: draftSessionId,
+      owner_uid: authSession.firebase_uid || authSession.user_id,
       hiker_id: hikerUniqueId,
       hiker_email: authSession.email,
       group_name: authSession.display_name,
@@ -573,6 +602,7 @@ export function HikerWorkspace({
       mountain_id: mountainId === MANUAL_OPTION ? `manual-${Date.now()}` : mountainId,
       mountain_name: resolvedMountainName,
       trail_name: resolvedTrailName,
+      entry_post: entryPostLabel,
       expedition_stage: 'QR_CHECKIN_ISSUED',
       checkin_code: qr.uniqueCode,
       checkin_photo_url: checkinPhotoUrls[0] ?? null,
@@ -657,9 +687,17 @@ export function HikerWorkspace({
       issuedAt: result.analysis.analyzed_at,
     });
 
+    const rawExit = (exitPostBySession[targetSession.id] ?? '').trim();
+    const resolvedExitPost = rawExit
+      ? rawExit.toLowerCase().startsWith('pos')
+        ? rawExit
+        : `Pos ${rawExit}`
+      : targetSession.exit_post || targetSession.entry_post || `Pos ${targetSession.trail_name}`;
+
     const nowIso = new Date().toISOString();
     const updatedRecord: GroupVerificationSession = {
       ...targetSession,
+      exit_post: resolvedExitPost,
       descent_code: descentQr.uniqueCode,
       descent_photo_url: descentDataUrls[0] ?? null,
       descent_photo_urls: descentDataUrls,
@@ -773,7 +811,7 @@ export function HikerWorkspace({
             e.target.value = '';
             if (files.length === 0) return;
             const compressed = await Promise.all(
-              files.map((f) => compressImageFile(f, 1024, 0.82))
+              files.map((f) => compressImageFile(f, 1024, 0.75))
             );
             handleAddCheckinPhotos(
               compressed.map((c) => c.dataUrl),
@@ -794,7 +832,7 @@ export function HikerWorkspace({
           />
         )}
 
-        <div className="mx-auto flex min-h-dvh w-full max-w-[440px] flex-col bg-[#F8F9F5] px-5 py-5 sm:min-h-[840px] sm:rounded-3xl sm:border sm:border-[#DCE3D6] sm:shadow-sm">
+        <div className="mx-auto flex min-h-dvh w-full max-w-3xl flex-col bg-[#F8F9F5] px-4 py-5 sm:min-h-[820px] sm:rounded-3xl sm:border sm:border-[#DCE3D6] sm:px-6 sm:shadow-sm">
           {/* Header Dokumentasi */}
           <header className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-3">
@@ -812,18 +850,18 @@ export function HikerWorkspace({
               </div>
             </div>
 
-            <span className="rounded-full bg-[#E8F0E4] px-2.5 py-1 font-mono text-[10px] font-bold text-[#1B3B2B]">
+            <span className="rounded-lg bg-[#E8F0E4] px-2.5 py-1 font-mono text-[10px] font-bold text-[#1B3B2B]">
               {isOnline ? 'ONLINE' : 'OFFLINE'}
             </span>
           </header>
 
-          {/* 3-Step Horizontal Pill Bar */}
+          {/* 3-Step Horizontal Bar (Clean labels without leading numbers) */}
           <div className="mt-4 grid grid-cols-3 gap-2">
             {(
               [
-                [1, '1 Foto barang'],
-                [2, '2 Tinjau'],
-                [3, '3 Simpan'],
+                [1, 'Foto Barang'],
+                [2, 'Tinjau'],
+                [3, 'Simpan'],
               ] as const
             ).map(([stepNum, label]) => {
               const isCurrent = docStep === stepNum;
@@ -836,7 +874,7 @@ export function HikerWorkspace({
                     stepNum > 1 && checkinPhotoUrls.length === 0 && expectedWasteList.length === 0
                   }
                   onClick={() => setDocStep(stepNum)}
-                  className={`min-h-[34px] rounded-full px-2.5 py-1.5 text-[11px] font-bold transition ${
+                  className={`min-h-[36px] rounded-xl px-2.5 py-1.5 text-xs font-bold transition whitespace-nowrap ${
                     isCurrent
                       ? 'bg-[#1B3B2B] text-[#F8F9F5]'
                       : isDone
@@ -985,10 +1023,10 @@ export function HikerWorkspace({
                 {/* Biar fotonya mudah dicek */}
                 <div className="space-y-2">
                   <p className="text-xs font-bold text-[#1B3B2B]">Biar fotonya mudah dicek</p>
-                  <div className="divide-y divide-[#EEF2EB] rounded-2xl border border-[#DCE3D6] bg-white px-3.5">
-                    <div className="flex items-start gap-3 py-3">
-                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#E8F0E4] text-xs font-bold text-[#1B3B2B]">
-                        1
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div className="flex items-start gap-3 rounded-2xl border border-[#DCE3D6] bg-white p-3.5">
+                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-[#E8F0E4] text-[#1B3B2B]">
+                        <Layers className="h-3.5 w-3.5" aria-hidden="true" />
                       </span>
                       <div>
                         <p className="text-xs font-bold text-[#1B3B2B]">Susun semua barang</p>
@@ -997,14 +1035,14 @@ export function HikerWorkspace({
                         </p>
                       </div>
                     </div>
-                    <div className="flex items-start gap-3 py-3">
-                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#E8F0E4] text-xs font-bold text-[#1B3B2B]">
-                        2
+                    <div className="flex items-start gap-3 rounded-2xl border border-[#DCE3D6] bg-white p-3.5">
+                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-[#E8F0E4] text-[#1B3B2B]">
+                        <Camera className="h-3.5 w-3.5" aria-hidden="true" />
                       </span>
                       <div>
                         <p className="text-xs font-bold text-[#1B3B2B]">Pastikan terlihat jelas</p>
                         <p className="text-[11px] text-[#5C6F63]">
-                          Gunakan cahaya cukup, hindari tumpukan.
+                          Gunakan cahaya cukup, hindari tumpukan kemasan.
                         </p>
                       </div>
                     </div>
@@ -1329,6 +1367,8 @@ export function HikerWorkspace({
                 downloadFileName={`huluguard-checkin-${savedCheckinSession.hiker_id ?? hikerUniqueId}.png`}
                 badgeText="SIAP VERIFIKASI PETUGAS"
                 badgeTone="earth"
+                entryPost={savedCheckinSession.entry_post}
+                exitPost={savedCheckinSession.exit_post}
               />
 
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1364,10 +1404,10 @@ export function HikerWorkspace({
   }
 
   // =========================================================================
-  // MAIN HIKER SHELL (HEADER + NOTIFICATIONS DRAWER + ACTIVE TAB + BOTTOM NAV)
+  // MAIN HIKER SHELL (RESPONSIVE: MOBILE BOTTOM BAR + TABLET/DESKTOP TOP NAV)
   // =========================================================================
   return (
-    <div className="min-h-dvh bg-[#EDF1EA] sm:py-6">
+    <div className="min-h-dvh bg-[#EDF1EA] md:py-6">
       {/* Hidden Gallery Input for Multi-Photo Descent Upload inside Riwayat */}
       <input
         ref={descentGalleryInputRef}
@@ -1381,7 +1421,7 @@ export function HikerWorkspace({
           const targetId = descentTargetIdRef.current;
           if (files.length === 0 || !targetId) return;
           const compressed = await Promise.all(
-            files.map((f) => compressImageFile(f, 1024, 0.82))
+            files.map((f) => compressImageFile(f, 1024, 0.75))
           );
           stageDescentPhotos(
             targetId,
@@ -1403,20 +1443,44 @@ export function HikerWorkspace({
         />
       )}
 
-      <div className="mx-auto flex min-h-dvh w-full max-w-[440px] flex-col justify-between bg-[#F8F9F5] sm:min-h-[840px] sm:overflow-hidden sm:rounded-3xl sm:border sm:border-[#DCE3D6] sm:shadow-sm">
-        <div className="flex-1 space-y-5 overflow-y-auto px-5 pb-6 pt-5">
-          {/* Header Top */}
-          <header className="flex items-center justify-between gap-2">
-            <div>
-              <p className="text-2xl font-extrabold tracking-tight text-[#1B3B2B]">
-                hulu guard
-              </p>
-              <p className="text-[9px] font-semibold uppercase tracking-[0.14em] text-[#5C6F63]">
-                JAGA ALAM, JAGA LANGKAH.
-              </p>
-            </div>
+      <div className="mx-auto flex min-h-dvh w-full max-w-4xl flex-col justify-between bg-[#F8F9F5] md:min-h-[820px] md:overflow-hidden md:rounded-3xl md:border md:border-[#DCE3D6] md:shadow-sm">
+        <div className="flex-1 space-y-5 overflow-y-auto px-4 pb-6 pt-4 sm:px-6 sm:pt-5">
+          {/* Header Top (3-Zone Contract on Desktop/Tablet) */}
+          <header className="flex items-center justify-between gap-4 border-b border-[#E3E7DE] pb-3.5">
+            <HuluGuardLogo size="sm" />
 
-            <div className="flex items-center gap-2">
+            <nav
+              aria-label="Navigasi Desktop Pendaki"
+              className="hidden md:flex items-center gap-5 text-xs font-semibold text-[#5C6F63]"
+            >
+              {(
+                [
+                  ['dashboard', 'Dashboard'],
+                  ['riwayat', 'Riwayat'],
+                  ['komunitas', 'Komunitas'],
+                  ['pengaturan', 'Pengaturan'],
+                  ['profil', 'Profil'],
+                ] as const
+              ).map(([tabKey, label]) => {
+                const isSelected = activeTab === tabKey;
+                return (
+                  <button
+                    key={tabKey}
+                    type="button"
+                    onClick={() => setActiveTab(tabKey)}
+                    className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
+                      isSelected
+                        ? 'border-b-2 border-[#1B3B2B] font-bold text-[#1B3B2B]'
+                        : 'hover:text-[#1B3B2B]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </nav>
+
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setShowNotificationsDrawer((prev) => !prev)}
@@ -1524,126 +1588,179 @@ export function HikerWorkspace({
 
           {/* ================= TAB 1: DASHBOARD PENDAKI ================= */}
           {activeTab === 'dashboard' && (
-            <div className="space-y-4">
-              <div>
-                <h1 className="text-[22px] font-bold leading-snug tracking-tight text-[#1B3B2B]">
-                  Jejak baikmu dimulai di sini.
-                </h1>
-                <p className="mt-0.5 text-xs text-[#5C6F63]">
-                  Setiap langkah, berarti untuk alam ·{' '}
-                  <span className="font-mono font-semibold text-[#1B3B2B]">
-                    {authSession.display_name} ({hikerUniqueId})
-                  </span>
-                </p>
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-end justify-between gap-2">
+                <div>
+                  <h1 className="text-[22px] font-bold leading-snug tracking-tight text-[#1B3B2B]">
+                    Jejak baikmu dimulai di sini.
+                  </h1>
+                  <p className="mt-0.5 text-xs text-[#5C6F63]">
+                    Setiap langkah, berarti untuk alam ·{' '}
+                    <span className="font-mono font-semibold text-[#1B3B2B]">
+                      {authSession.display_name} ({hikerUniqueId})
+                    </span>
+                  </p>
+                </div>
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1 text-xs font-bold ${trustBandInfo.badgeClass}`}
+                >
+                  <Star className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                  <span className="font-mono tabular-nums">{trustSummary.score.toFixed(1)}</span>
+                  <span>· {trustBandInfo.label}</span>
+                </span>
               </div>
 
-              {/* 2 Stat Cards */}
-              <div className="grid grid-cols-2 gap-3">
+              {/* 3 Stat Cards (Skor Kepercayaan + Pendakian + Aksi Plus-One — NO kg metrics) */}
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                 <div className="flex flex-col justify-between rounded-2xl bg-[#1B3B2B] p-4 text-[#F8F9F5]">
-                  <Mountain className="h-4 w-4 text-[#C8E3A6]" aria-hidden="true" />
-                  <div className="mt-3 flex items-baseline gap-1.5">
-                    <span className="font-mono text-2xl font-extrabold tabular-nums">
-                      {totalHikesCount}
-                    </span>
-                    <span className="text-xs text-[#C8E3A6]/90">Pendakian</span>
+                  <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-[#C8E3A6]">
+                    <span>Skor Kepercayaan</span>
+                    <Star className="h-4 w-4 fill-[#C8E3A6] text-[#C8E3A6]" aria-hidden="true" />
+                  </div>
+                  <div className="mt-3">
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="font-mono text-2xl font-extrabold tabular-nums">
+                        {trustSummary.score.toFixed(1)}
+                      </span>
+                      <span className="text-xs text-[#C8E3A6]/90">/ 5.0</span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[#C8E3A6]/90">
+                      {trustSummary.isNewHiker ? 'Pendaki Baru' : 'Terverifikasi Pos'}
+                    </p>
                   </div>
                 </div>
 
                 <div className="flex flex-col justify-between rounded-2xl border border-[#DCE3D6] bg-[#EEF3EA] p-4 text-[#1B3B2B]">
                   <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#5C6F63]">
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Sampah terkumpul</span>
+                    <Mountain className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Total Pendakian</span>
                   </div>
-                  <div className="mt-3 flex items-baseline gap-1">
+                  <div className="mt-3 flex items-baseline gap-1.5">
                     <span className="font-mono text-2xl font-extrabold tabular-nums">
-                      {liveWasteKg.toFixed(1).replace('.', ',')}
+                      {totalHikesCount}
                     </span>
-                    <span className="text-xs font-semibold text-[#5C6F63]">kg</span>
+                    <span className="text-xs font-semibold text-[#5C6F63]">Pendakian</span>
+                  </div>
+                </div>
+
+                <div className="col-span-2 flex flex-col justify-between rounded-2xl border border-[#DCE3D6] bg-white p-4 text-[#1B3B2B] sm:col-span-1">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#5C6F63]">
+                    <Award className="h-3.5 w-3.5 text-[#8C623D]" aria-hidden="true" />
+                    <span>Aksi Plus-One</span>
+                  </div>
+                  <div className="mt-3 flex items-baseline gap-1.5">
+                    <span className="font-mono text-2xl font-extrabold tabular-nums">
+                      {trustSummary.plusOneCount}
+                    </span>
+                    <span className="text-xs font-semibold text-[#5C6F63]">Kali bersih ekstra</span>
                   </div>
                 </div>
               </div>
 
-              {/* Aktivitas Pendakian Bar Chart */}
-              <section className="rounded-2xl border border-[#DCE3D6] bg-white p-4">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-sm font-bold text-[#1B3B2B]">Aktivitas pendakian</h2>
-                    <p className="text-[11px] text-[#5C6F63] tabular-nums">
-                      {totalHikesCount} pendakian · Jun – Nov 2026
-                    </p>
+              {/* Multi-column Responsive Grid on Tablet & Desktop for Activity + Active Hike + CTA */}
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
+                {/* Aktivitas Pendakian Bar Chart */}
+                <section className="rounded-2xl border border-[#DCE3D6] bg-white p-4 md:col-span-7">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-bold text-[#1B3B2B]">Aktivitas pendakian</h2>
+                      <p className="text-[11px] text-[#5C6F63] tabular-nums">
+                        {totalHikesCount} pendakian · Jun – Nov 2026
+                      </p>
+                    </div>
+                    <span className="inline-flex items-center gap-1 rounded-lg border border-[#DCE3D6] bg-[#F8F9F5] px-2.5 py-1 text-[11px] font-medium text-[#5C6F63]">
+                      <span>6 bulan</span>
+                      <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                    </span>
                   </div>
-                  <span className="inline-flex items-center gap-1 rounded-full border border-[#DCE3D6] bg-[#F8F9F5] px-2.5 py-1 text-[11px] font-medium text-[#5C6F63]">
-                    <span>6 bulan</span>
-                    <ChevronDown className="h-3 w-3" aria-hidden="true" />
-                  </span>
-                </div>
 
-                <div className="mt-4 grid grid-cols-6 items-end gap-2 pt-3">
-                  {monthlyActivity.map((bar) => {
-                    const heightPct =
-                      bar.count === 0
-                        ? 8
-                        : Math.max(18, Math.round((bar.count / maxActivity) * 86));
-                    return (
-                      <div key={bar.label} className="flex flex-col items-center gap-1.5">
-                        <span className="font-mono text-[10px] font-bold text-[#5C6F63] tabular-nums">
-                          {bar.count}
-                        </span>
-                        <div className="flex h-20 w-full items-end justify-center">
-                          <div
-                            style={{ height: `${heightPct}%` }}
-                            className={`w-6 rounded-t-lg transition-all ${
-                              bar.count === 0
-                                ? 'bg-[#E8F0E4]'
-                                : bar.active
-                                ? 'bg-[#1B3B2B]'
-                                : 'bg-[#C4D6B6]'
+                  <div className="mt-4 grid grid-cols-6 items-end gap-2 pt-3">
+                    {monthlyActivity.map((bar) => {
+                      const heightPct =
+                        bar.count === 0
+                          ? 8
+                          : Math.max(18, Math.round((bar.count / maxActivity) * 86));
+                      return (
+                        <div key={bar.label} className="flex flex-col items-center gap-1.5">
+                          <span className="font-mono text-[10px] font-bold text-[#5C6F63] tabular-nums">
+                            {bar.count}
+                          </span>
+                          <div className="flex h-20 w-full items-end justify-center">
+                            <div
+                              style={{ height: `${heightPct}%` }}
+                              className={`w-6 rounded-t-lg transition-all ${
+                                bar.count === 0
+                                  ? 'bg-[#E8F0E4]'
+                                  : bar.active
+                                  ? 'bg-[#1B3B2B]'
+                                  : 'bg-[#C4D6B6]'
+                              }`}
+                            />
+                          </div>
+                          <span
+                            className={`text-[10px] ${
+                              bar.active ? 'font-bold text-[#1B3B2B]' : 'text-[#5C6F63]'
                             }`}
-                          />
+                          >
+                            {bar.label}
+                          </span>
                         </div>
-                        <span
-                          className={`text-[10px] ${
-                            bar.active ? 'font-bold text-[#1B3B2B]' : 'text-[#5C6F63]'
-                          }`}
-                        >
-                          {bar.label}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
+                      );
+                    })}
+                  </div>
+                </section>
 
-              {/* Badge kamu */}
-              <section className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-bold text-[#1B3B2B]">Badge kamu</h2>
-                  <span className="text-[11px] font-medium text-[#5C6F63]">
-                    {earnedBadgeCount} diraih
-                  </span>
+                {/* Right Column: Badge & Ready to Hike CTA */}
+                <div className="space-y-4 md:col-span-5">
+                  <section className="space-y-2.5 rounded-2xl border border-[#DCE3D6] bg-white p-4">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-sm font-bold text-[#1B3B2B]">Badge kamu</h2>
+                      <span className="text-[11px] font-medium text-[#5C6F63]">
+                        {earnedBadgeCount} diraih
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {earnedBadges.map((b) => {
+                        const Icon = b.icon;
+                        return (
+                          <div
+                            key={b.title}
+                            className={`flex flex-col items-center rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] p-2.5 text-center ${
+                              b.earned ? '' : 'opacity-55'
+                            }`}
+                          >
+                            <div
+                              className={`mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl text-[#1B3B2B] ${b.bgClass}`}
+                            >
+                              <Icon className="h-4 w-4" aria-hidden="true" />
+                            </div>
+                            <p className="text-[11px] font-bold text-[#1B3B2B]">{b.title}</p>
+                            <p className="text-[9px] text-[#5C6F63]">{b.desc}</p>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+
+                  <div className="rounded-3xl bg-[#1B3B2B] p-4 text-[#F8F9F5]">
+                    <p className="text-base font-bold">Siap mendaki lagi?</p>
+                    <p className="mt-0.5 text-xs text-[#C8E3A6]/85">
+                      Catat barang bawaan &amp; dapatkan QR lintas pos.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={startNewDocumentation}
+                      className="mt-3.5 inline-flex min-h-[44px] w-full items-center justify-between rounded-2xl bg-[#C8E3A6] px-4 py-2.5 text-xs font-bold text-[#1B3B2B] transition hover:bg-[#BAE08F]"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Camera className="h-4 w-4" aria-hidden="true" />
+                        <span>Mulai foto</span>
+                      </span>
+                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </div>
                 </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {earnedBadges.map((b) => {
-                    const Icon = b.icon;
-                    return (
-                      <div
-                        key={b.title}
-                        className={`flex flex-col items-center rounded-2xl border border-[#DCE3D6] bg-white p-3 text-center ${
-                          b.earned ? '' : 'opacity-55'
-                        }`}
-                      >
-                        <div
-                          className={`mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl text-[#1B3B2B] ${b.bgClass}`}
-                        >
-                          <Icon className="h-4 w-4" aria-hidden="true" />
-                        </div>
-                        <p className="text-[11px] font-bold text-[#1B3B2B]">{b.title}</p>
-                        <p className="text-[9px] text-[#5C6F63]">{b.desc}</p>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
+              </div>
 
               {/* Shortcut if an active hike is ongoing */}
               {activeInProgressHike && (
@@ -1653,7 +1770,7 @@ export function HikerWorkspace({
                     setActiveTab('riwayat');
                     setSelectedHistoryId(activeInProgressHike.id);
                   }}
-                  className="flex w-full items-center justify-between rounded-2xl border border-[#C8E3A6] bg-[#E8F0E4] p-3 text-left transition hover:border-[#1B3B2B]"
+                  className="flex w-full items-center justify-between rounded-2xl border border-[#C8E3A6] bg-[#E8F0E4] p-3.5 text-left transition hover:border-[#1B3B2B]"
                 >
                   <div className="min-w-0">
                     <p className="text-xs font-bold text-[#1B3B2B]">
@@ -1673,25 +1790,6 @@ export function HikerWorkspace({
                   <ChevronRight className="h-4 w-4 shrink-0 text-[#1B3B2B]" aria-hidden="true" />
                 </button>
               )}
-
-              {/* Dark Green CTA Card */}
-              <div className="rounded-3xl bg-[#1B3B2B] p-4 text-[#F8F9F5]">
-                <p className="text-base font-bold">Siap mendaki lagi?</p>
-                <p className="mt-0.5 text-xs text-[#C8E3A6]/85">
-                  Catat barang bawaan &amp; sampahmu.
-                </p>
-                <button
-                  type="button"
-                  onClick={startNewDocumentation}
-                  className="mt-3.5 inline-flex min-h-[44px] w-full items-center justify-between rounded-2xl bg-[#C8E3A6] px-4 py-2.5 text-xs font-bold text-[#1B3B2B] transition hover:bg-[#BAE08F]"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <Camera className="h-4 w-4" aria-hidden="true" />
-                    <span>Mulai foto</span>
-                  </span>
-                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                </button>
-              </div>
             </div>
           )}
 
@@ -1736,12 +1834,15 @@ export function HikerWorkspace({
                           {selectedHistorySession.mountain_name}
                         </h2>
                         <p className="text-xs text-[#5C6F63]">
-                          Jalur {selectedHistorySession.trail_name} ·{' '}
-                          {formatDateTimeId(selectedHistorySession.created_at)}
+                          {selectedHistorySession.entry_post ?? `Pos ${selectedHistorySession.trail_name}`}
+                          {selectedHistorySession.exit_post
+                            ? ` → ${selectedHistorySession.exit_post}`
+                            : ''}{' '}
+                          · {formatDateTimeId(selectedHistorySession.created_at)}
                         </p>
                       </div>
                       <span
-                        className={`rounded-full px-2.5 py-1 text-[10px] font-bold ${
+                        className={`rounded-lg px-2.5 py-1 text-[10px] font-bold ${
                           getStageLabel(
                             selectedHistorySession.expedition_stage,
                             selectedHistorySession.final_status
@@ -1822,13 +1923,15 @@ export function HikerWorkspace({
                         badgeTone={
                           selectedHistorySession.checkin_verified_at ? 'forest' : 'earth'
                         }
+                        entryPost={selectedHistorySession.entry_post}
+                        exitPost={selectedHistorySession.exit_post}
                       />
                     )}
 
-                    {/* Descent Reporting Section (Always active even after Check-in ACC by Officer) */}
+                    {/* Descent Reporting Section (Always active even after Check-in ACC by Officer, supports Cross-Trail Pos Turun) */}
                     {!selectedHistorySession.is_sample &&
                       selectedHistorySession.expedition_stage !== 'CLEARED' && (
-                        <div className="space-y-2.5 rounded-2xl border border-[#1B3B2B]/20 bg-[#E8F0E4]/75 p-3.5">
+                        <div className="space-y-3 rounded-2xl border border-[#1B3B2B]/20 bg-[#E8F0E4]/75 p-3.5">
                           <div>
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <p className="text-xs font-bold text-[#1B3B2B]">
@@ -1837,15 +1940,38 @@ export function HikerWorkspace({
                                   : 'Turun Gunung? Upload Foto Sampah Turun'}
                               </p>
                               {selectedHistorySession.checkin_verified_at && (
-                                <span className="rounded-full bg-[#C8E3A6] px-2 py-0.5 text-[10px] font-bold text-[#1B3B2B]">
+                                <span className="rounded-lg bg-[#C8E3A6] px-2 py-0.5 text-[10px] font-bold text-[#1B3B2B]">
                                   Check-in Terverifikasi ✓
                                 </span>
                               )}
                             </div>
                             <p className="mt-0.5 text-[11px] text-[#5C6F63]">
-                              Unggah 1 atau beberapa foto sampah turun. Sistem otomatis membandingkan dengan barang bawaan saat Check-in.
+                              Unggah 1 atau beberapa foto sampah turun. Bisa turun dari pos basecamp berbeda (Lintas Jalur).
                             </p>
                           </div>
+
+                          <label className="block space-y-1">
+                            <span className="text-[11px] font-semibold text-[#1B3B2B]">
+                              Pos Turun / Basecamp Keluar (Lintas Jalur)
+                            </span>
+                            <input
+                              type="text"
+                              value={
+                                exitPostBySession[selectedHistorySession.id] ??
+                                selectedHistorySession.exit_post ??
+                                selectedHistorySession.entry_post ??
+                                `Pos ${selectedHistorySession.trail_name}`
+                              }
+                              onChange={(e) =>
+                                setExitPostBySession((prev) => ({
+                                  ...prev,
+                                  [selectedHistorySession.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="Mis. Pos Gunung Putri / Pos Suwanting"
+                              className="min-h-[38px] w-full rounded-xl border border-[#DCE3D6] bg-white px-3 text-xs text-[#1B3B2B] focus:border-[#1B3B2B] focus:outline-none"
+                            />
+                          </label>
 
                           {(stagedDescentBySession[selectedHistorySession.id] ?? []).length > 0 && (
                             <div className="space-y-2">
@@ -2020,6 +2146,8 @@ export function HikerWorkspace({
                                   ? 'alert'
                                   : 'forest'
                               }
+                              entryPost={selectedHistorySession.entry_post}
+                              exitPost={selectedHistorySession.exit_post}
                             />
                           )}
                         </div>
@@ -2039,11 +2167,11 @@ export function HikerWorkspace({
                     className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-2xl bg-[#1B3B2B] px-4 text-xs font-bold text-[#F8F9F5]"
                   >
                     <Camera className="h-4 w-4" aria-hidden="true" />
-                    <span>Mulai Dokumentasi</span>
+                    <span>Buat Check-In Baru</span>
                   </button>
                 </div>
               ) : (
-                <div className="space-y-2.5">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                   {visibleHistorySessions.map((session) => {
                     const badge = getStageLabel(session.expedition_stage, session.final_status);
                     return (
@@ -2051,7 +2179,7 @@ export function HikerWorkspace({
                         key={session.id}
                         type="button"
                         onClick={() => setSelectedHistoryId(session.id)}
-                        className="flex w-full items-center justify-between gap-3 rounded-2xl border border-[#DCE3D6] bg-white p-3.5 text-left transition hover:bg-[#F8F9F5]"
+                        className="flex w-full items-center justify-between gap-3 rounded-2xl border border-[#DCE3D6] bg-white p-3.5 text-left transition hover:border-[#1B3B2B]/40 hover:bg-[#F8F9F5]"
                       >
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -2064,14 +2192,17 @@ export function HikerWorkspace({
                               </span>
                             )}
                           </div>
-                          <p className="text-[11px] text-[#5C6F63]">
-                            {session.checkin_code ?? session.hiker_id ?? session.group_name} · Jalur{' '}
-                            {session.trail_name} ·{' '}
-                            {session.expected_waste_list.reduce((s, x) => s + x.quantity, 0)} item
+                          <p className="truncate text-[11px] text-[#5C6F63]">
+                            {session.checkin_code ?? session.hiker_id ?? session.group_name} ·{' '}
+                            {session.entry_post ?? `Pos ${session.trail_name}`}
+                            {session.exit_post && session.exit_post !== session.entry_post
+                              ? ` → ${session.exit_post}`
+                              : ''}{' '}
+                            · {session.expected_waste_list.reduce((s, x) => s + x.quantity, 0)} item
                           </p>
                           <div className="flex flex-wrap items-center gap-2">
                             <span
-                              className={`inline-block rounded-full px-2.5 py-0.5 text-[10px] font-bold ${badge.tone}`}
+                              className={`inline-block rounded-lg px-2 py-0.5 text-[10px] font-bold ${badge.tone}`}
                             >
                               {badge.text}
                             </span>
@@ -2088,6 +2219,17 @@ export function HikerWorkspace({
                 </div>
               )}
             </div>
+          )}
+
+          {/* ================= TAB 3: KOMUNITAS PENDAKI ================= */}
+          {activeTab === 'komunitas' && (
+            <CommunityWorkspaceTab
+              authSession={authSession}
+              posts={communityPosts}
+              stewardsLeaderboard={stewardsLeaderboard}
+              onCreatePost={onCreateCommunityPost}
+              onToggleSupport={onToggleCommunitySupport}
+            />
           )}
 
           {/* ================= TAB 3: PENGATURAN ================= */}
@@ -2398,15 +2540,16 @@ export function HikerWorkspace({
           )}
         </div>
 
-        {/* Fixed 4-Tab Bottom Navigation Bar: Dashboard, Riwayat, Pengaturan, Profil */}
+        {/* Fixed 5-Tab Bottom Navigation Bar on Mobile (hidden on Tablet/Desktop where top nav is active) */}
         <nav
           aria-label="Navigasi Utama Pendaki"
-          className="grid grid-cols-4 border-t border-[#E3E7DE] bg-white/95 px-2 py-2 pb-safe"
+          className="grid grid-cols-5 border-t border-[#E3E7DE] bg-white/95 px-1.5 py-2 pb-safe md:hidden"
         >
           {(
             [
               ['dashboard', 'Dashboard', LayoutGrid],
               ['riwayat', 'Riwayat', History],
+              ['komunitas', 'Komunitas', Users],
               ['pengaturan', 'Pengaturan', Settings],
               ['profil', 'Profil', User],
             ] as const
@@ -2417,7 +2560,7 @@ export function HikerWorkspace({
                 key={tabKey}
                 type="button"
                 onClick={() => setActiveTab(tabKey)}
-                className={`relative flex flex-col items-center justify-center gap-1 rounded-xl py-1.5 text-[11px] font-semibold transition ${
+                className={`relative flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl px-1 py-1 text-[10px] font-semibold transition whitespace-nowrap shrink-0 ${
                   isSelected ? 'text-[#1B3B2B]' : 'text-[#8E9E93] hover:text-[#5C6F63]'
                 }`}
               >

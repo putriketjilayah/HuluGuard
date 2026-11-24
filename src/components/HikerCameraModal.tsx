@@ -75,7 +75,7 @@ export function HikerCameraModal({
 
   const handleFilePicked = async (file: File | undefined) => {
     if (!file) return;
-    const compressed = await compressImageFile(file, 1024, 0.82);
+    const compressed = await compressImageFile(file, 1024, 0.75);
     onCaptureDataUrl(
       compressed.dataUrl,
       `${compressed.width}×${compressed.height}px · ${(compressed.sizeBytes / 1024).toFixed(0)} KB`
@@ -95,7 +95,7 @@ export function HikerCameraModal({
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.drawImage(video, 0, 0, w, h);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
         onCaptureDataUrl(dataUrl, `${w}×${h}px · Kamera Langsung`);
         return;
       }

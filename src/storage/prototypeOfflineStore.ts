@@ -1,18 +1,21 @@
 import type {
+  CommunityPost,
   GroupVerificationSession,
   PrototypeAuthSession,
   PrototypeNotification,
   PrototypeRegisteredUser,
   PrototypeUserRole,
 } from '../types/prototype';
+import { SAMPLE_COMMUNITY_POSTS } from '../utils/prototypeDomain';
 
 const DB_NAME = 'huluguard_prototype_offline_v1';
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 const SESSIONS_STORE = 'hiker_sessions';
 const DRAFT_STORE = 'draft_state';
 const AUTH_STORE = 'auth_state';
 const USERS_STORE = 'prototype_users';
 const NOTIFS_STORE = 'notifications';
+const COMMUNITY_STORE = 'community_posts';
 const ACTIVE_DRAFT_KEY = 'active_session_id';
 const ACTIVE_AUTH_KEY = 'current_user';
 
@@ -21,6 +24,7 @@ const LS_ACTIVE_SESSION_KEY = 'huluguard.semifinal.active_session_id.v1';
 const LS_AUTH_KEY = 'huluguard.semifinal.auth_session.v1';
 const LS_USERS_KEY = 'huluguard.semifinal.users.v1';
 const LS_NOTIFS_KEY = 'huluguard.semifinal.notifications.v1';
+const LS_COMMUNITY_KEY = 'huluguard.semifinal.community_posts.v1';
 
 export const DEMO_PROTOTYPE_ACCOUNTS: Record<PrototypeUserRole, PrototypeRegisteredUser> = {
   PENDAKI: {
@@ -30,6 +34,11 @@ export const DEMO_PROTOTYPE_ACCOUNTS: Record<PrototypeUserRole, PrototypeRegiste
     name: 'Raka Pratama',
     email: 'pendaki@huluguard.id',
     password: 'pendaki123',
+    city: 'Bogor',
+    trust_score: 4.9,
+    verified_hikes_count: 12,
+    plus_one_count: 3,
+    review_violation_count: 0,
     is_demo: true,
     created_at: '2026-11-01T06:00:00.000Z',
   },
@@ -41,6 +50,10 @@ export const DEMO_PROTOTYPE_ACCOUNTS: Record<PrototypeUserRole, PrototypeRegiste
     password: 'petugas123',
     post_name: 'Pos Basecamp Cibodas',
     notify_discrepancy: true,
+    trust_score: 5.0,
+    verified_hikes_count: 0,
+    plus_one_count: 0,
+    review_violation_count: 0,
     is_demo: true,
     created_at: '2026-11-01T06:00:00.000Z',
   },
@@ -71,9 +84,12 @@ function openOfflineDb(): Promise<IDBDatabase> | null {
       if (!db.objectStoreNames.contains(NOTIFS_STORE)) {
         db.createObjectStore(NOTIFS_STORE, { keyPath: 'id' });
       }
+      if (!db.objectStoreNames.contains(COMMUNITY_STORE)) {
+        db.createObjectStore(COMMUNITY_STORE, { keyPath: 'id' });
+      }
     };
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('Failed to open IndexedDB'));
+    request.onerror = () => reject(request.error ?? new Error('Failed to open offline store'));
   });
 
   return dbPromise;
@@ -170,7 +186,7 @@ export async function savePersistedPrototypeSession(
       tx.onerror = () => reject(tx.error);
     });
   } catch {
-    // Fallback remains in localStorage
+    // Fallback remains in web cache
   }
 }
 
@@ -202,7 +218,7 @@ export async function saveActiveDraftSessionId(sessionId: string | null): Promis
       tx.onerror = () => reject(tx.error);
     });
   } catch {
-    // Ignore IDB errors
+    // Ignore store errors
   }
 }
 
@@ -279,7 +295,7 @@ export async function savePersistedPrototypeAuth(
       tx.onerror = () => reject(tx.error);
     });
   } catch {
-    // Ignore IDB errors
+    // Ignore store errors
   }
 }
 
@@ -303,7 +319,7 @@ export async function loadPersistedPrototypeAuth(): Promise<PrototypeAuthSession
   }
 }
 
-function deterministicHex6(input: string): string {
+export function deterministicHex6(input: string): string {
   let h1 = 0x811c9dc5;
   let h2 = 0xdeadbeef;
   for (let i = 0; i < input.length; i += 1) {
@@ -317,7 +333,7 @@ function deterministicHex6(input: string): string {
   return combined.toUpperCase();
 }
 
-function deriveNameFromEmail(email: string, role: PrototypeUserRole): string {
+export function deriveNameFromEmail(email: string, role: PrototypeUserRole): string {
   const local = email.split('@')[0] ?? '';
   const cleaned = local
     .replace(/[._-]+/g, ' ')
@@ -380,7 +396,7 @@ async function persistRegisteredUser(user: PrototypeRegisteredUser, allUsers: Pr
       tx.onerror = () => reject(tx.error);
     });
   } catch {
-    // Fallback remains in localStorage
+    // Fallback remains
   }
 }
 
@@ -389,6 +405,7 @@ export async function resolveLocalPrototypeAuth(params: {
   email?: string;
   password?: string;
   name?: string;
+  firebaseUid?: string;
   isDemo?: boolean;
   isSignup?: boolean;
 }): Promise<PrototypeAuthSession> {
@@ -414,6 +431,7 @@ export async function resolveLocalPrototypeAuth(params: {
     const prev = existingUsers[existingIndex];
     targetUser = {
       ...prev,
+      firebase_uid: params.firebaseUid ?? prev.firebase_uid,
       name: trimmedName || prev.name,
       password: params.password && params.password.trim() ? params.password.trim() : prev.password,
       is_demo: Boolean(params.isDemo || prev.is_demo),
@@ -422,13 +440,18 @@ export async function resolveLocalPrototypeAuth(params: {
   } else {
     const code = deterministicHex6(`${role}:${normalizedEmail}`);
     targetUser = {
-      id: `${role.toLowerCase()}-${code}`,
+      id: params.firebaseUid || `${role.toLowerCase()}-${code}`,
+      firebase_uid: params.firebaseUid,
       hiker_id: role === 'PENDAKI' ? `HGR-${code}` : undefined,
       role,
       name: trimmedName || (params.isDemo ? demoTemplate.name : deriveNameFromEmail(normalizedEmail, role)),
       email: normalizedEmail,
       password: cleanPassword,
       post_name: role === 'PETUGAS' ? 'Pos Basecamp Cibodas' : undefined,
+      trust_score: params.isDemo ? (role === 'PENDAKI' ? 4.9 : 5.0) : 5.0,
+      verified_hikes_count: params.isDemo && role === 'PENDAKI' ? 12 : 0,
+      plus_one_count: params.isDemo && role === 'PENDAKI' ? 3 : 0,
+      review_violation_count: 0,
       is_demo: Boolean(params.isDemo),
       created_at: new Date().toISOString(),
     };
@@ -440,6 +463,7 @@ export async function resolveLocalPrototypeAuth(params: {
   const authSession: PrototypeAuthSession = {
     role: targetUser.role,
     user_id: targetUser.id,
+    firebase_uid: targetUser.firebase_uid,
     hiker_id: targetUser.hiker_id,
     display_name: targetUser.name,
     email: targetUser.email,
@@ -449,6 +473,10 @@ export async function resolveLocalPrototypeAuth(params: {
     emergency_contact: targetUser.emergency_contact,
     post_name: targetUser.post_name,
     notify_discrepancy: targetUser.notify_discrepancy ?? true,
+    trust_score: targetUser.trust_score ?? 5.0,
+    verified_hikes_count: targetUser.verified_hikes_count ?? 0,
+    plus_one_count: targetUser.plus_one_count ?? 0,
+    review_violation_count: targetUser.review_violation_count ?? 0,
     token: `local-session-${targetUser.id}-${Date.now()}`,
     is_demo: Boolean(params.isDemo || targetUser.is_demo),
     logged_in_at: new Date().toISOString(),
@@ -468,6 +496,10 @@ export async function updateLocalPrototypeProfile(
     emergency_contact?: string;
     post_name?: string;
     notify_discrepancy?: boolean;
+    trust_score?: number;
+    verified_hikes_count?: number;
+    plus_one_count?: number;
+    review_violation_count?: number;
   }
 ): Promise<PrototypeAuthSession> {
   const nextSession: PrototypeAuthSession = {
@@ -491,6 +523,20 @@ export async function updateLocalPrototypeProfile(
       updates.notify_discrepancy !== undefined
         ? updates.notify_discrepancy
         : session.notify_discrepancy,
+    trust_score:
+      updates.trust_score !== undefined ? updates.trust_score : session.trust_score,
+    verified_hikes_count:
+      updates.verified_hikes_count !== undefined
+        ? updates.verified_hikes_count
+        : session.verified_hikes_count,
+    plus_one_count:
+      updates.plus_one_count !== undefined
+        ? updates.plus_one_count
+        : session.plus_one_count,
+    review_violation_count:
+      updates.review_violation_count !== undefined
+        ? updates.review_violation_count
+        : session.review_violation_count,
   };
 
   const users = readRegisteredUsersSync();
@@ -507,6 +553,10 @@ export async function updateLocalPrototypeProfile(
       emergency_contact: nextSession.emergency_contact,
       post_name: nextSession.post_name,
       notify_discrepancy: nextSession.notify_discrepancy,
+      trust_score: nextSession.trust_score,
+      verified_hikes_count: nextSession.verified_hikes_count,
+      plus_one_count: nextSession.plus_one_count,
+      review_violation_count: nextSession.review_violation_count,
     };
     users[idx] = updatedUser;
     await persistRegisteredUser(updatedUser, users);
@@ -562,7 +612,7 @@ export async function clearCompletedSessionPhotos(
       });
     }
   } catch {
-    // Ignore IDB errors
+    // Ignore store errors
   }
 
   return { clearedCount, updatedSessions };
@@ -627,7 +677,7 @@ export async function deleteLocalPrototypeAccount(
       });
     }
   } catch {
-    // Ignore IDB errors
+    // Ignore store errors
   }
 
   await savePersistedPrototypeAuth(null);
@@ -698,7 +748,7 @@ export async function addPrototypeNotification(
       });
     }
   } catch {
-    // Fallback remains in localStorage
+    // Fallback remains
   }
   return next;
 }
@@ -733,7 +783,91 @@ export async function markAllNotificationsRead(
       });
     }
   } catch {
-    // Ignore IDB errors
+    // Ignore store errors
   }
   return updated;
+}
+
+// =========================================================================
+// Community Posts Offline Persistence & Queue
+// =========================================================================
+function readLocalCommunitySync(): CommunityPost[] {
+  if (typeof window === 'undefined') return SAMPLE_COMMUNITY_POSTS;
+  try {
+    const raw = window.localStorage.getItem(LS_COMMUNITY_KEY);
+    if (!raw) return SAMPLE_COMMUNITY_POSTS;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return SAMPLE_COMMUNITY_POSTS;
+    return parsed.filter(
+      (p): p is CommunityPost =>
+        Boolean(p) && typeof p === 'object' && typeof (p as CommunityPost).id === 'string'
+    );
+  } catch {
+    return SAMPLE_COMMUNITY_POSTS;
+  }
+}
+
+function writeLocalCommunityMirror(posts: CommunityPost[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LS_COMMUNITY_KEY, JSON.stringify(posts.slice(0, 100)));
+  } catch {
+    try {
+      const compact = posts.slice(0, 50).map((p) => ({
+        ...p,
+        photo_url: p.photo_url && p.photo_url.length < 90_000 ? p.photo_url : undefined,
+      }));
+      window.localStorage.setItem(LS_COMMUNITY_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore quota issue
+    }
+  }
+}
+
+export async function loadPersistedCommunityPosts(): Promise<CommunityPost[]> {
+  const lsPosts = readLocalCommunitySync();
+  try {
+    const db = await openOfflineDb();
+    if (!db) return lsPosts;
+    const idbItems = await new Promise<CommunityPost[]>((resolve, reject) => {
+      const tx = db.transaction(COMMUNITY_STORE, 'readonly');
+      const req = tx.objectStore(COMMUNITY_STORE).getAll();
+      req.onsuccess = () => resolve((req.result as CommunityPost[]) ?? []);
+      req.onerror = () => reject(req.error);
+    });
+    const byId = new Map<string, CommunityPost>();
+    for (const s of SAMPLE_COMMUNITY_POSTS) byId.set(s.id, s);
+    for (const p of lsPosts) byId.set(p.id, p);
+    for (const p of idbItems) byId.set(p.id, p);
+    return Array.from(byId.values()).sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return b.created_at.localeCompare(a.created_at);
+    });
+  } catch {
+    return lsPosts;
+  }
+}
+
+export async function savePersistedCommunityPost(
+  post: CommunityPost,
+  allPosts?: CommunityPost[]
+): Promise<void> {
+  if (allPosts) {
+    writeLocalCommunityMirror(allPosts);
+  } else {
+    const existing = readLocalCommunitySync().filter((p) => p.id !== post.id);
+    writeLocalCommunityMirror([post, ...existing]);
+  }
+  try {
+    const db = await openOfflineDb();
+    if (!db) return;
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(COMMUNITY_STORE, 'readwrite');
+      tx.objectStore(COMMUNITY_STORE).put(post);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Fallback remains
+  }
 }

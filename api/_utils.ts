@@ -1,9 +1,8 @@
-import { GoogleGenAI, ThinkingLevel, type GenerateContentResponse } from '@google/genai';
+import { GoogleGenAI, type GenerateContentResponse } from '@google/genai';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { WasteCategoryId } from '../src/types/prototype.ts';
 
-export const GEMINI_VISION_MODEL = 'gemini-4-hydrogen';
-export const GEMINI_VISION_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+export const GEMINI_VISION_MODEL = 'gemini-2.5-flash';
 
 export const WASTE_CAT_ORDER: WasteCategoryId[] = [
   'plastic_bottle',
@@ -135,11 +134,15 @@ export function getConfiguredGeminiClient():
 
 export function isTransientVisionError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|quota|500|INTERNAL|ECONNRESET|ETIMEDOUT|temporarily unavailable/i.test(
+  return /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|quota|500|INTERNAL|ECONNRESET|ETIMEDOUT|fetch failed|temporarily unavailable/i.test(
     msg
   );
 }
 
+/**
+ * Calls stable gemini-2.5-flash with deterministic low temperature (0.1)
+ * and a brief 2-attempt automatic retry (1.8s delay) on transient network/rate-limit errors.
+ */
 export async function generateGeminiVisionWithRetry(
   ai: GoogleGenAI,
   params: {
@@ -147,33 +150,31 @@ export async function generateGeminiVisionWithRetry(
     responseSchema: Record<string, unknown>;
   }
 ): Promise<{ response: GenerateContentResponse; modelUsed: string }> {
-  const attempts: Array<{ model: string; delayMs: number; useLowThinking: boolean }> = [
-    { model: GEMINI_VISION_MODEL, delayMs: 0, useLowThinking: true },
-    { model: GEMINI_VISION_FALLBACK_MODEL, delayMs: 400, useLowThinking: false },
-    { model: GEMINI_VISION_FALLBACK_MODEL, delayMs: 1200, useLowThinking: false },
-  ];
-
+  const retryDelaysMs = [0, 1800];
   let lastError: unknown;
-  for (const step of attempts) {
-    if (step.delayMs > 0) {
-      await new Promise((r) => setTimeout(r, step.delayMs));
+
+  for (let i = 0; i < retryDelaysMs.length; i += 1) {
+    if (retryDelaysMs[i] > 0) {
+      await new Promise((r) => setTimeout(r, retryDelaysMs[i]));
     }
     try {
       const response = await ai.models.generateContent({
-        model: step.model,
+        model: GEMINI_VISION_MODEL,
         contents: params.contents,
         config: {
           seed: 42,
-          ...(step.useLowThinking
-            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-            : { temperature: 0.1 }),
+          temperature: 0.1,
           responseMimeType: 'application/json',
           responseSchema: params.responseSchema,
         },
       });
-      return { response, modelUsed: step.model };
+      return { response, modelUsed: GEMINI_VISION_MODEL };
     } catch (err) {
       lastError = err;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[HuluGuard Gemini Vision] Attempt ${i + 1}/${retryDelaysMs.length} (${GEMINI_VISION_MODEL}) failed: ${errMsg.slice(0, 280)}`
+      );
       if (!isTransientVisionError(err)) {
         throw err;
       }
@@ -182,37 +183,47 @@ export async function generateGeminiVisionWithRetry(
   throw lastError;
 }
 
-export function mapGeminiErrorResponse(err: unknown): { status: number; message: string } {
-  const msg = err instanceof Error ? err.message : String(err);
-  if (/403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(msg)) {
+export function mapGeminiErrorResponse(err: unknown): {
+  status: number;
+  message: string;
+  debugDetail: string;
+} {
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const debugDetail = `${GEMINI_VISION_MODEL}: ${rawMsg.replace(/\s+/g, ' ').slice(0, 240)}`;
+  if (/403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(rawMsg)) {
     return {
       status: 403,
       message: 'Akses layanan analisis foto ditolak atau kunci API server belum valid.',
+      debugDetail,
     };
   }
-  if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+  if (/429|RESOURCE_EXHAUSTED|quota/i.test(rawMsg)) {
     return {
       status: 429,
       message:
-        'Kuota pemindaian otomatis server sedang penuh atau batas harian tercapai. Tunggu beberapa saat lalu ketuk Periksa Ulang, atau tambah item secara manual di bawah.',
+        'Batas antrean permintaan pemindaian sedang penuh. Tunggu sebentar lalu ketuk Periksa Ulang, atau tambah item secara manual di bawah.',
+      debugDetail,
     };
   }
   if (isTransientVisionError(err)) {
     return {
       status: 503,
       message:
-        'Server analisis foto sedang mengalami lonjakan antrean sementara. Tunggu beberapa detik lalu ketuk Periksa Ulang.',
+        'Koneksi ke server analisis foto sedang padat. Ketuk Periksa Ulang beberapa detik lagi, atau lanjutkan input item manual di bawah.',
+      debugDetail,
     };
   }
-  if (/404|NOT_FOUND/i.test(msg)) {
+  if (/404|NOT_FOUND/i.test(rawMsg)) {
     return {
       status: 502,
-      message: 'Layanan analisis foto tidak tersedia sementara.',
+      message: 'Layanan analisis foto tidak tersedia sementara. Silakan input item manual di bawah.',
+      debugDetail,
     };
   }
   return {
     status: 502,
-    message: 'Gagal memproses foto. Pastikan foto jelas lalu coba lagi.',
+    message: 'Gagal memproses foto otomatis. Kamu tetap dapat menambah atau mengoreksi item di bawah.',
+    debugDetail,
   };
 }
 

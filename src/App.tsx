@@ -3,6 +3,19 @@ import { HikerWorkspace } from './components/HikerWorkspace';
 import { OfficerWorkspace } from './components/OfficerWorkspace';
 import { PrototypeLoginScreen } from './components/PrototypeLoginScreen';
 import {
+  initializeFirebaseConnectionCheck,
+  loadStewardsLeaderboardFromFirestore,
+  signOutFromFirebase,
+  subscribeToCommunityPostsFromFirestore,
+  subscribeToFirebaseAuthChanges,
+  subscribeToHikesFromFirestore,
+  syncCommunityPostToFirestore,
+  syncHikeToFirestore,
+  syncUserProfileToFirestore,
+  toggleCommunityPostSupportInFirestore,
+  updateHikerTrustScoreInFirestore,
+} from './services/firebaseSyncService';
+import {
   fetchPrototypeSessionsFromServer,
   savePrototypeSessionOnServer,
 } from './services/geminiVisionService';
@@ -10,21 +23,30 @@ import {
   addPrototypeNotification,
   clearCompletedSessionPhotos,
   deleteLocalPrototypeAccount,
+  loadPersistedCommunityPosts,
   loadPersistedPrototypeAuth,
   loadPersistedPrototypeSessions,
   loadPrototypeNotifications,
   markAllNotificationsRead,
   readSyncPrototypeAuthFallback,
+  savePersistedCommunityPost,
   savePersistedPrototypeAuth,
   savePersistedPrototypeSession,
   updateLocalPrototypeProfile,
 } from './storage/prototypeOfflineStore';
 import type {
+  CommunityPost,
+  CommunityPostTag,
   GroupVerificationSession,
   PrototypeAuthSession,
   PrototypeNotification,
+  StewardLeaderboardEntry,
 } from './types/prototype';
-import { SAMPLE_PROTOTYPE_SESSIONS } from './utils/prototypeDomain';
+import {
+  SAMPLE_COMMUNITY_POSTS,
+  SAMPLE_PROTOTYPE_SESSIONS,
+  SAMPLE_STEWARDS_LEADERBOARD,
+} from './utils/prototypeDomain';
 
 const STAGE_ORDER: Record<string, number> = {
   DRAFT_CHECKIN: 0,
@@ -59,6 +81,9 @@ function mergeSessionLists(
 
     byId.set(s.id, {
       ...winner,
+      owner_uid: winner.owner_uid ?? loser.owner_uid,
+      entry_post: winner.entry_post ?? loser.entry_post,
+      exit_post: winner.exit_post ?? loser.exit_post,
       checkin_photo_url: winner.checkin_photo_url ?? loser.checkin_photo_url ?? null,
       checkin_photo_urls:
         winner.checkin_photo_urls && winner.checkin_photo_urls.length > 0
@@ -79,13 +104,39 @@ function mergeSessionLists(
   });
 }
 
+function mergeCommunityPostLists(
+  incoming: CommunityPost[],
+  existing: CommunityPost[]
+): CommunityPost[] {
+  const byId = new Map<string, CommunityPost>();
+  for (const p of existing) {
+    byId.set(p.id, p);
+  }
+  for (const p of incoming) {
+    const prev = byId.get(p.id);
+    if (!prev || p.updated_at.localeCompare(prev.updated_at) >= 0) {
+      byId.set(p.id, p);
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return b.created_at.localeCompare(a.created_at);
+  });
+}
+
 export default function App() {
   const [authSession, setAuthSession] = useState<PrototypeAuthSession | null>(() =>
     readSyncPrototypeAuthFallback()
   );
   const [liveSessions, setLiveSessions] = useState<GroupVerificationSession[]>([]);
   const [notifications, setNotifications] = useState<PrototypeNotification[]>([]);
+  const [communityPosts, setCommunityPosts] = useState<CommunityPost[]>(SAMPLE_COMMUNITY_POSTS);
+  const [stewardsLeaderboard, setStewardsLeaderboard] = useState<StewardLeaderboardEntry[]>(
+    SAMPLE_STEWARDS_LEADERBOARD
+  );
   const liveSessionsRef = useRef<GroupVerificationSession[]>([]);
+  const communityPostsRef = useRef<CommunityPost[]>(SAMPLE_COMMUNITY_POSTS);
+  const [firebaseUid, setFirebaseUid] = useState<string | null>(null);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -94,11 +145,25 @@ export default function App() {
     liveSessionsRef.current = liveSessions;
   }, [liveSessions]);
 
+  useEffect(() => {
+    communityPostsRef.current = communityPosts;
+  }, [communityPosts]);
+
+  // Initialize Firestore connection check & Firebase Auth state observer
+  useEffect(() => {
+    void initializeFirebaseConnectionCheck();
+    const unsubAuth = subscribeToFirebaseAuthChanges((fbUser) => {
+      setFirebaseUid(fbUser?.uid ?? null);
+    });
+    return () => unsubAuth();
+  }, []);
+
   const hydrateData = useCallback(async (activeRef: { active: boolean }) => {
-    const [persistedAuth, offlineSessions, persistedNotifs] = await Promise.all([
+    const [persistedAuth, offlineSessions, persistedNotifs, persistedPosts] = await Promise.all([
       loadPersistedPrototypeAuth(),
       loadPersistedPrototypeSessions(),
       loadPrototypeNotifications(),
+      loadPersistedCommunityPosts(),
     ]);
 
     if (!activeRef.active) return;
@@ -106,6 +171,13 @@ export default function App() {
       setAuthSession((prev) => prev ?? persistedAuth);
     }
     setNotifications(persistedNotifs);
+    if (persistedPosts.length > 0) {
+      setCommunityPosts((prev) => {
+        const merged = mergeCommunityPostLists(persistedPosts, prev);
+        communityPostsRef.current = merged;
+        return merged;
+      });
+    }
     if (offlineSessions.length > 0) {
       setLiveSessions((prev) => {
         const merged = mergeSessionLists(offlineSessions, prev).filter((s) => !s.is_sample);
@@ -126,7 +198,7 @@ export default function App() {
     }
   }, []);
 
-  // Hydrate persistent Auth + Offline sessions + Notifications + Server sessions on mount & auth switch
+  // Hydrate persistent Auth + Offline sessions + Community + Server sessions
   useEffect(() => {
     const state = { active: true };
     void hydrateData(state);
@@ -141,24 +213,81 @@ export default function App() {
     };
   }, [authSession?.user_id, hydrateData]);
 
-  // Online/offline watcher & automatic pending queue sync
+  // Firestore Real-Time Subscriptions for Hikes, Community Posts, and Stewards Leaderboard
   useEffect(() => {
-    const handleOnline = async () => {
-      setIsOnline(true);
-      const current = await loadPersistedPrototypeSessions();
-      const pending = current.filter((s) => !s.is_sample && s.pending_sync);
-      for (const item of pending) {
-        const ok = await savePrototypeSessionOnServer(item);
-        if (ok) {
-          const syncedItem = { ...item, pending_sync: false };
-          await savePersistedPrototypeSession(syncedItem);
-          setLiveSessions((prev) => {
-            const merged = mergeSessionLists([syncedItem], prev).filter((s) => !s.is_sample);
-            liveSessionsRef.current = merged;
-            return merged;
-          });
-        }
+    if (!authSession || !firebaseUid) return;
+
+    const unsubHikes = subscribeToHikesFromFirestore(authSession.role, (cloudHikes) => {
+      if (cloudHikes.length === 0) return;
+      setLiveSessions((prev) => {
+        const merged = mergeSessionLists(cloudHikes, prev).filter((s) => !s.is_sample);
+        liveSessionsRef.current = merged;
+        return merged;
+      });
+    });
+
+    const unsubCommunity = subscribeToCommunityPostsFromFirestore((cloudPosts) => {
+      setCommunityPosts((prev) => {
+        const merged = mergeCommunityPostLists(cloudPosts, prev);
+        communityPostsRef.current = merged;
+        return merged;
+      });
+    });
+
+    void loadStewardsLeaderboardFromFirestore().then((entries) => {
+      setStewardsLeaderboard(entries);
+    });
+
+    return () => {
+      if (unsubHikes) unsubHikes();
+      if (unsubCommunity) unsubCommunity();
+    };
+  }, [authSession?.role, authSession?.user_id, firebaseUid]);
+
+  // Flush pending offline queues whenever online or Firebase auth becomes active
+  const flushPendingOfflineQueues = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+    const currentSessions = await loadPersistedPrototypeSessions();
+    const pendingSessions = currentSessions.filter((s) => !s.is_sample && s.pending_sync);
+    for (const item of pendingSessions) {
+      const [serverOk, cloudOk] = await Promise.all([
+        savePrototypeSessionOnServer(item),
+        syncHikeToFirestore(item, firebaseUid ?? undefined),
+      ]);
+      if (serverOk || cloudOk) {
+        const syncedItem = { ...item, pending_sync: false };
+        await savePersistedPrototypeSession(syncedItem);
+        setLiveSessions((prev) => {
+          const merged = mergeSessionLists([syncedItem], prev).filter((s) => !s.is_sample);
+          liveSessionsRef.current = merged;
+          return merged;
+        });
       }
+    }
+
+    const currentPosts = await loadPersistedCommunityPosts();
+    const pendingPosts = currentPosts.filter((p) => p.pending_sync);
+    for (const post of pendingPosts) {
+      const synced = await syncCommunityPostToFirestore(post);
+      if (synced) {
+        const cleanPost: CommunityPost = { ...post, pending_sync: false };
+        await savePersistedCommunityPost(cleanPost);
+        setCommunityPosts((prev) => mergeCommunityPostLists([cleanPost], prev));
+      }
+    }
+  }, [firebaseUid]);
+
+  useEffect(() => {
+    if (isOnline && firebaseUid) {
+      void flushPendingOfflineQueues();
+    }
+  }, [isOnline, firebaseUid, flushPendingOfflineQueues]);
+
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      void flushPendingOfflineQueues();
     };
     const handleOffline = () => setIsOnline(false);
 
@@ -168,7 +297,7 @@ export default function App() {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, []);
+  }, [flushPendingOfflineQueues]);
 
   const allOfficerSessions = useMemo(
     () => mergeSessionLists(liveSessions, SAMPLE_PROTOTYPE_SESSIONS),
@@ -178,44 +307,62 @@ export default function App() {
   const handleLoginSuccess = useCallback((session: PrototypeAuthSession) => {
     setAuthSession(session);
     void savePersistedPrototypeAuth(session);
+    void syncUserProfileToFirestore(session);
   }, []);
 
   const handleLogout = useCallback(() => {
     setAuthSession(null);
     void savePersistedPrototypeAuth(null);
+    void signOutFromFirebase();
     if (typeof window !== 'undefined') {
       window.history.replaceState({ hgLoggedOut: true }, '');
     }
   }, []);
 
-  const handleUpsertSession = useCallback(async (session: GroupVerificationSession) => {
-    const withPending: GroupVerificationSession = {
-      ...session,
-      pending_sync: true,
-      is_sample: false,
-    };
+  const handleUpsertSession = useCallback(
+    async (session: GroupVerificationSession) => {
+      const withOwner: GroupVerificationSession = {
+        ...session,
+        owner_uid: session.owner_uid || firebaseUid || authSession?.firebase_uid || authSession?.user_id,
+        pending_sync: true,
+        is_sample: false,
+      };
 
-    const nextLiveList = mergeSessionLists([withPending], liveSessionsRef.current).filter(
-      (s) => !s.is_sample
-    );
-    liveSessionsRef.current = nextLiveList;
-    setLiveSessions(nextLiveList);
+      const nextLiveList = mergeSessionLists([withOwner], liveSessionsRef.current).filter(
+        (s) => !s.is_sample
+      );
+      liveSessionsRef.current = nextLiveList;
+      setLiveSessions(nextLiveList);
 
-    await savePersistedPrototypeSession(withPending, nextLiveList);
+      await savePersistedPrototypeSession(withOwner, nextLiveList);
 
-    if (typeof navigator === 'undefined' || navigator.onLine) {
-      const syncedOk = await savePrototypeSessionOnServer(withPending);
-      if (syncedOk) {
-        const clean: GroupVerificationSession = { ...withPending, pending_sync: false };
-        const syncedList = mergeSessionLists([clean], liveSessionsRef.current).filter(
-          (s) => !s.is_sample
-        );
-        liveSessionsRef.current = syncedList;
-        setLiveSessions(syncedList);
-        await savePersistedPrototypeSession(clean, syncedList);
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        const [serverOk, cloudOk] = await Promise.all([
+          savePrototypeSessionOnServer(withOwner),
+          syncHikeToFirestore(withOwner, firebaseUid ?? undefined),
+        ]);
+        if (serverOk || cloudOk) {
+          const clean: GroupVerificationSession = { ...withOwner, pending_sync: false };
+          const syncedList = mergeSessionLists([clean], liveSessionsRef.current).filter(
+            (s) => !s.is_sample
+          );
+          liveSessionsRef.current = syncedList;
+          setLiveSessions(syncedList);
+          await savePersistedPrototypeSession(clean, syncedList);
+        }
       }
-    }
-  }, []);
+    },
+    [authSession?.firebase_uid, authSession?.user_id, firebaseUid]
+  );
+
+  const handleOfficerTrustScoreUpdate = useCallback(
+    async (ownerUid: string | undefined, finalStatus: 'Match' | 'Review' | 'Plus-One') => {
+      await updateHikerTrustScoreInFirestore({ ownerUid, finalStatus });
+      const entries = await loadStewardsLeaderboardFromFirestore();
+      setStewardsLeaderboard(entries);
+    },
+    []
+  );
 
   const handleAddNotification = useCallback(async (notif: PrototypeNotification) => {
     const next = await addPrototypeNotification(notif);
@@ -241,12 +388,92 @@ export default function App() {
       emergency_contact?: string;
       post_name?: string;
       notify_discrepancy?: boolean;
+      trust_score?: number;
+      verified_hikes_count?: number;
+      plus_one_count?: number;
+      review_violation_count?: number;
     }) => {
       if (!authSession) return;
       const updated = await updateLocalPrototypeProfile(authSession, updates);
       setAuthSession(updated);
+      await syncUserProfileToFirestore(updated);
     },
     [authSession]
+  );
+
+  const handleCreateCommunityPost = useCallback(
+    async (params: {
+      tag: CommunityPostTag;
+      mountain_name: string;
+      trail_name?: string;
+      content: string;
+      photo_url?: string;
+      pinned?: boolean;
+    }) => {
+      if (!authSession) return;
+      const nowIso = new Date().toISOString();
+      const post: CommunityPost = {
+        id: `post-${Date.now()}-${Math.round(Math.random() * 1000)}`,
+        author_uid: firebaseUid || authSession.firebase_uid || authSession.user_id,
+        author_name: authSession.display_name,
+        author_role: authSession.role,
+        author_hiker_id: authSession.hiker_id,
+        author_trust_score: authSession.trust_score ?? 5.0,
+        kind:
+          authSession.role === 'PETUGAS' && params.tag === 'Pengumuman Basecamp'
+            ? 'announcement'
+            : 'post',
+        tag: params.tag,
+        mountain_name: params.mountain_name,
+        trail_name: params.trail_name,
+        content: params.content,
+        photo_url: params.photo_url,
+        supporter_uids: [],
+        pinned: Boolean(params.pinned && authSession.role === 'PETUGAS'),
+        pending_sync: true,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+
+      const nextList = mergeCommunityPostLists([post], communityPostsRef.current);
+      communityPostsRef.current = nextList;
+      setCommunityPosts(nextList);
+      await savePersistedCommunityPost(post, nextList);
+
+      const synced = await syncCommunityPostToFirestore(post);
+      if (synced) {
+        const cleanPost = { ...post, pending_sync: false };
+        const cleanList = mergeCommunityPostLists([cleanPost], communityPostsRef.current);
+        communityPostsRef.current = cleanList;
+        setCommunityPosts(cleanList);
+        await savePersistedCommunityPost(cleanPost, cleanList);
+      }
+    },
+    [authSession, firebaseUid]
+  );
+
+  const handleToggleCommunitySupport = useCallback(
+    async (post: CommunityPost) => {
+      if (!authSession) return;
+      const actorUid = firebaseUid || authSession.firebase_uid || authSession.user_id;
+      const already = post.supporter_uids.includes(actorUid);
+      const nextSupporters = already
+        ? post.supporter_uids.filter((u) => u !== actorUid)
+        : [...post.supporter_uids, actorUid];
+
+      const updatedPost: CommunityPost = {
+        ...post,
+        supporter_uids: nextSupporters,
+        updated_at: new Date().toISOString(),
+      };
+      const nextList = mergeCommunityPostLists([updatedPost], communityPostsRef.current);
+      communityPostsRef.current = nextList;
+      setCommunityPosts(nextList);
+      await savePersistedCommunityPost(updatedPost, nextList);
+
+      await toggleCommunityPostSupportInFirestore(post, actorUid);
+    },
+    [authSession, firebaseUid]
   );
 
   const handleClearCompletedPhotos = useCallback(async (): Promise<number> => {
@@ -267,6 +494,7 @@ export default function App() {
     setLiveSessions(remainingSessions);
     const notifs = await loadPrototypeNotifications();
     setNotifications(notifs);
+    await signOutFromFirebase();
     setAuthSession(null);
   }, [authSession]);
 
@@ -280,10 +508,15 @@ export default function App() {
         authSession={authSession}
         allSessions={allOfficerSessions}
         notifications={notifications}
+        communityPosts={communityPosts}
+        stewardsLeaderboard={stewardsLeaderboard}
         onUpsertSession={handleUpsertSession}
+        onFinalizeTrustScore={handleOfficerTrustScoreUpdate}
         onAddNotification={handleAddNotification}
         onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
         onUpdateProfile={handleUpdateProfile}
+        onCreateCommunityPost={handleCreateCommunityPost}
+        onToggleCommunitySupport={handleToggleCommunitySupport}
         onLogout={handleLogout}
       />
     );
@@ -295,10 +528,14 @@ export default function App() {
       savedLiveSessions={liveSessions}
       isOnline={isOnline}
       notifications={notifications}
+      communityPosts={communityPosts}
+      stewardsLeaderboard={stewardsLeaderboard}
       onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
       onUpsertSession={handleUpsertSession}
       onAddNotification={handleAddNotification}
       onUpdateProfile={handleUpdateProfile}
+      onCreateCommunityPost={handleCreateCommunityPost}
+      onToggleCommunitySupport={handleToggleCommunitySupport}
       onClearCompletedPhotos={handleClearCompletedPhotos}
       onDeleteAccount={handleDeleteAccount}
       onLogout={handleLogout}

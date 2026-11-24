@@ -235,6 +235,10 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes): P
     });
   } catch (err) {
     const mapped = mapGeminiErrorResponse(err);
-    sendJson(res, mapped.status, { ok: false, message: mapped.message });
+    sendJson(res, mapped.status, {
+      ok: false,
+      message: mapped.message,
+      debugDetail: mapped.debugDetail,
+    });
   }
 }

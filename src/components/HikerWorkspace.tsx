@@ -810,8 +810,10 @@ export function HikerWorkspace({
             const files = Array.from(e.target.files ?? []).slice(0, 6);
             e.target.value = '';
             if (files.length === 0) return;
+            const targetMaxEdge = files.length >= 4 ? 800 : 1024;
+            const targetQuality = files.length >= 4 ? 0.68 : 0.75;
             const compressed = await Promise.all(
-              files.map((f) => compressImageFile(f, 1024, 0.75))
+              files.map((f) => compressImageFile(f, targetMaxEdge, targetQuality))
             );
             handleAddCheckinPhotos(
               compressed.map((c) => c.dataUrl),

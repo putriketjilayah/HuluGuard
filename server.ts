@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
@@ -1291,7 +1291,8 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // Gemini Multimodal Vision API Proxy (Semifinal Prototype)
   // ---------------------------------------------------------------------------
-  const GEMINI_VISION_MODEL = 'gemini-2.5-flash';
+  const GEMINI_VISION_MODEL = 'gemini-4-hydrogen';
+  const GEMINI_VISION_FALLBACK_MODELS = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
   const WASTE_CAT_ORDER: WasteCategoryId[] = [
     'plastic_bottle',
     'food_wrapper',
@@ -1391,6 +1392,11 @@ async function startServer() {
     );
   }
 
+  function isRetryableOrFallbackModelError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err);
+    return isTransientVisionError(err) || /404|NOT_FOUND/i.test(msg);
+  }
+
   async function generateServerVisionWithRetry(
     ai: GoogleGenAI,
     params: {
@@ -1400,35 +1406,46 @@ async function startServer() {
       responseSchema: Record<string, unknown>;
     }
   ) {
-    const retryDelaysMs = [0, 1800];
     let lastError: unknown;
+    const modelErrors: string[] = [];
 
-    for (let i = 0; i < retryDelaysMs.length; i += 1) {
-      if (retryDelaysMs[i] > 0) {
-        await new Promise((r) => setTimeout(r, retryDelaysMs[i]));
-      }
-      try {
-        const response = await ai.models.generateContent({
-          model: GEMINI_VISION_MODEL,
-          contents: params.contents,
-          config: {
-            seed: 42,
-            temperature: 0.1,
-            responseMimeType: 'application/json',
-            responseSchema: params.responseSchema,
-          },
-        });
-        return { response, modelUsed: GEMINI_VISION_MODEL };
-      } catch (err) {
-        lastError = err;
-        const errMsg = err instanceof Error ? err.message : String(err);
-        console.error(
-          `[HuluGuard Gemini Vision] Attempt ${i + 1}/${retryDelaysMs.length} (${GEMINI_VISION_MODEL}) failed: ${errMsg.slice(0, 280)}`
-        );
-        if (!isTransientVisionError(err)) {
-          throw err;
+    for (const modelName of GEMINI_VISION_FALLBACK_MODELS) {
+      const retryDelaysMs = [0, 1200];
+      const isGemini4 = modelName.startsWith('gemini-4-');
+
+      for (let i = 0; i < retryDelaysMs.length; i += 1) {
+        if (retryDelaysMs[i] > 0) {
+          await new Promise((r) => setTimeout(r, retryDelaysMs[i]));
+        }
+        try {
+          const response = await ai.models.generateContent({
+            model: modelName,
+            contents: params.contents,
+            config: {
+              seed: 42,
+              responseMimeType: 'application/json',
+              responseSchema: params.responseSchema,
+              ...(isGemini4 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+            },
+          });
+          return { response, modelUsed: modelName };
+        } catch (err) {
+          lastError = err;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const summary = `${modelName}#${i + 1}: ${errMsg.replace(/\s+/g, ' ').slice(0, 140)}`;
+          modelErrors.push(summary);
+          console.error(`[HuluGuard Gemini Vision] ${summary}`);
+          if (/404|NOT_FOUND/i.test(errMsg)) {
+            break;
+          }
+          if (!isRetryableOrFallbackModelError(err)) {
+            throw err;
+          }
         }
       }
+    }
+    if (lastError instanceof Error) {
+      (lastError as Error & { modelErrors?: string[] }).modelErrors = modelErrors;
     }
     throw lastError;
   }
@@ -1439,7 +1456,12 @@ async function startServer() {
     debugDetail: string;
   } {
     const rawMsg = err instanceof Error ? err.message : String(err);
-    const debugDetail = `${GEMINI_VISION_MODEL}: ${rawMsg.replace(/\s+/g, ' ').slice(0, 240)}`;
+    const modelErrors =
+      err instanceof Error && Array.isArray((err as Error & { modelErrors?: string[] }).modelErrors)
+        ? (err as Error & { modelErrors?: string[] }).modelErrors!.join(' | ').slice(0, 800)
+        : '';
+    const debugDetail =
+      modelErrors || `${GEMINI_VISION_MODEL}: ${rawMsg.replace(/\s+/g, ' ').slice(0, 240)}`;
     if (/403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(rawMsg)) {
       return {
         status: 403,

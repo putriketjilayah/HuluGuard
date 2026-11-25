@@ -75,7 +75,12 @@ export function computePrototypeQrDigest(payloadJson: string): string {
     hash = Math.imul(hash, 16777619);
   }
   const hex = (hash >>> 0).toString(16).toUpperCase().padStart(8, '0');
-  return `HG-${hex.slice(0, 4)}-${hex.slice(4, 8)}`;
+  const firstPart = hex.slice(0, 4);
+  let secondPart = hex.slice(4, 8);
+  if (firstPart.endsWith('4') && secondPart.startsWith('4')) {
+    secondPart = `A${secondPart.slice(1)}`;
+  }
+  return `HG-${firstPart}-${secondPart}`;
 }
 
 export function buildCheckinQrPayload(params: {

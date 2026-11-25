@@ -3,6 +3,7 @@ import { registerSW } from 'virtual:pwa-register';
 import 'leaflet/dist/leaflet.css';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { AppLocaleProvider } from './i18n/appLocale';
 import './index.css';
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
@@ -33,6 +34,8 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>
-    <App />
+    <AppLocaleProvider>
+      <App />
+    </AppLocaleProvider>
   </ErrorBoundary>
 );

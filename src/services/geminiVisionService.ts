@@ -106,7 +106,19 @@ export async function analyzeCheckinPhotoWithGemini(params: {
   imageDataUrls?: string[];
   groupName?: string;
   mountainName?: string;
-}): Promise<{ ok: true; analysis: CheckinVisionAnalysis } | { ok: false; errorMessage: string }> {
+}): Promise<
+  | { ok: true; analysis: CheckinVisionAnalysis }
+  | { ok: false; offline?: boolean; errorMessage: string }
+> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      ok: false,
+      offline: true,
+      errorMessage:
+        'Mode offline aktif. Analisis foto otomatis akan diproses saat koneksi kembali; kamu tetap bisa menambah item manual & menyimpan QR Check-in sekarang.',
+    };
+  }
+
   const urls =
     params.imageDataUrls && params.imageDataUrls.length > 0
       ? params.imageDataUrls
@@ -201,7 +213,19 @@ export async function analyzeDescentPhotoWithGemini(params: {
   expectedWasteList: ExpectedWasteEntry[];
   groupName?: string;
   mountainName?: string;
-}): Promise<{ ok: true; analysis: DescentVisionAnalysis } | { ok: false; errorMessage: string }> {
+}): Promise<
+  | { ok: true; analysis: DescentVisionAnalysis }
+  | { ok: false; offline?: boolean; errorMessage: string }
+> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      ok: false,
+      offline: true,
+      errorMessage:
+        'Mode offline aktif. Foto sampah turun tersimpan di perangkat dan analisis otomatis akan disinkronkan saat koneksi kembali.',
+    };
+  }
+
   const descentUrls =
     params.descentImageDataUrls && params.descentImageDataUrls.length > 0
       ? params.descentImageDataUrls

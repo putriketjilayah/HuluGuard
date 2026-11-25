@@ -1,10 +1,12 @@
 import type {
   CommunityPost,
   DescentComparisonRow,
+  DescentVisionAnalysis,
   ExpectedWasteEntry,
   ExtraTrailWasteEntry,
   GroupVerificationSession,
   RangerFinalDecision,
+  SessionScoreAudit,
   StewardLeaderboardEntry,
   TrustScoreBand,
   TrustScoreSummary,
@@ -290,6 +292,501 @@ export function mapDecisionToFinalStatus(decision: RangerFinalDecision): Verific
   return 'Review';
 }
 
+export interface ShortfallItemBreakdown {
+  category: WasteCategoryId;
+  categoryLabel: string;
+  expectedQty: number;
+  descentQty: number;
+  shortfallQty: number;
+  affectedItemLabels: string[];
+}
+
+export interface DetailedShortfallReport {
+  hasShortfall: boolean;
+  totalExpected: number;
+  totalDescent: number;
+  totalShortfall: number;
+  totalExtra: number;
+  missingCategories: ShortfallItemBreakdown[];
+  suggestedOfficerNoteId: string;
+  suggestedOfficerNoteEn: string;
+}
+
+/**
+ * Automatically computes category & item-level shortfalls by comparing Check-in expected waste vs Descent items.
+ */
+export function buildDetailedShortfallReport(
+  session: GroupVerificationSession
+): DetailedShortfallReport {
+  const rows = session.descent_analysis?.comparison_rows ?? [];
+  const missingCategories: ShortfallItemBreakdown[] = [];
+
+  let totalExpected = 0;
+  let totalDescent = 0;
+  let totalShortfall = 0;
+  let totalExtra = 0;
+
+  if (rows.length > 0) {
+    for (const row of rows) {
+      const exp = Math.max(0, Math.round(row.expected_qty));
+      const desc = Math.max(0, Math.round(row.descent_detected_qty));
+      const diff = desc - exp;
+      totalExpected += exp;
+      totalDescent += desc;
+
+      if (diff < 0) {
+        const shortfall = Math.abs(diff);
+        totalShortfall += shortfall;
+        const labels = session.expected_waste_list
+          .filter((item) => item.category === row.category && item.quantity > 0)
+          .map((item) => `${item.item_label} (×${item.quantity})`);
+        missingCategories.push({
+          category: row.category,
+          categoryLabel: WASTE_CATEGORY_META[row.category].label,
+          expectedQty: exp,
+          descentQty: desc,
+          shortfallQty: shortfall,
+          affectedItemLabels: labels,
+        });
+      } else if (diff > 0) {
+        totalExtra += diff;
+      }
+    }
+  } else {
+    for (const item of session.expected_waste_list) {
+      totalExpected += Math.max(0, Math.round(item.quantity));
+    }
+  }
+
+  const extraItemsSum = (session.descent_analysis?.extra_items_found ?? []).reduce(
+    (sum, item) => sum + Math.max(0, Math.round(item.quantity)),
+    0
+  );
+  totalExtra = Math.max(totalExtra, extraItemsSum);
+
+  const summaryId = missingCategories
+    .map((m) =>
+      m.affectedItemLabels.length > 0
+        ? `Kurang ${m.shortfallQty} ${m.categoryLabel} (dari: ${m.affectedItemLabels.join(', ')})`
+        : `Kurang ${m.shortfallQty} ${m.categoryLabel}`
+    )
+    .join('; ');
+  const summaryEn = missingCategories
+    .map((m) =>
+      m.affectedItemLabels.length > 0
+        ? `Short ${m.shortfallQty} ${m.categoryLabel} (items: ${m.affectedItemLabels.join(', ')})`
+        : `Short ${m.shortfallQty} ${m.categoryLabel}`
+    )
+    .join('; ');
+
+  return {
+    hasShortfall: totalShortfall > 0,
+    totalExpected,
+    totalDescent,
+    totalShortfall,
+    totalExtra,
+    missingCategories,
+    suggestedOfficerNoteId: summaryId
+      ? `Selisih terdeteksi otomatis: ${summaryId}.`
+      : 'Semua barang bawaan terverifikasi lengkap sesuai daftar naik.',
+    suggestedOfficerNoteEn: summaryEn
+      ? `Automatic shortfall detected: ${summaryEn}.`
+      : 'All carry-in items verified complete against check-in list.',
+  };
+}
+
+/**
+ * Computes transparent Trust Score delta and before->after formula for a verified session.
+ */
+export function computeSessionScoreAudit(params: {
+  allHikerSessions: GroupVerificationSession[];
+  targetSession: GroupVerificationSession;
+  decision: RangerFinalDecision;
+  verifierName: string;
+  verifierPost: string;
+  verifiedAt: string;
+  isDemo?: boolean;
+}): SessionScoreAudit {
+  const withoutTarget = params.allHikerSessions.filter(
+    (s) => !s.is_sample && s.id !== params.targetSession.id && s.expedition_stage === 'CLEARED'
+  );
+  const baseSummary = computeHikerTrustScore(withoutTarget, Boolean(params.isDemo));
+  const scoreBefore = baseSummary.score;
+
+  const finalStatus = mapDecisionToFinalStatus(params.decision);
+  const delta =
+    finalStatus === 'Plus-One' ? 0.15 : finalStatus === 'Review' ? -0.5 : 0.05;
+  const rawAfter =
+    finalStatus === 'Review'
+      ? Math.max(0.0, scoreBefore + delta)
+      : Math.min(5.0, scoreBefore + delta);
+  const scoreAfter = Math.round(rawAfter * 10) / 10;
+
+  const shortfallReport = buildDetailedShortfallReport(params.targetSession);
+  const reason_id =
+    finalStatus === 'Review'
+      ? `Status Review (${shortfallReport.totalShortfall} item belum kembali): penyesuaian skor -0.5 poin untuk peninjauan transparan.`
+      : finalStatus === 'Plus-One'
+      ? `Status Plus-One (+${shortfallReport.totalExtra || 1} sampah ekstra jalur): bonus skor +0.15 (maks 5.0).`
+      : `Status Match (bawaan lengkap): apresiasi skor +0.05 (maks 5.0).`;
+  const reason_en =
+    finalStatus === 'Review'
+      ? `Review status (${shortfallReport.totalShortfall} missing item(s)): -0.5 score adjustment recorded for transparent audit.`
+      : finalStatus === 'Plus-One'
+      ? `Plus-One status (+${shortfallReport.totalExtra || 1} extra trail item(s)): +0.15 bonus (cap 5.0).`
+      : `Match status (complete return): +0.05 score boost (cap 5.0).`;
+
+  return {
+    score_before: scoreBefore,
+    delta,
+    score_after: scoreAfter,
+    shortfall_count: shortfallReport.totalShortfall,
+    extra_count: shortfallReport.totalExtra,
+    verified_by: params.verifierName,
+    verified_post: params.verifierPost,
+    verified_at: params.verifiedAt,
+    reason_id,
+    reason_en,
+  };
+}
+
+/**
+ * Creates a structured offline descent analysis when offline so hikers can still adjust quantities
+ * and generate an offline QR Code Turun without waiting for cloud vision.
+ */
+export function buildOfflineDescentAnalysis(params: {
+  expectedWasteList: ExpectedWasteEntry[];
+  descentCountsByCat?: Partial<Record<WasteCategoryId, number>>;
+  extraCount?: number;
+  analyzedAt?: string;
+}): DescentVisionAnalysis {
+  const expectedByCat = sumExpectedByCategory(params.expectedWasteList);
+  const rows: DescentComparisonRow[] = WASTE_CATEGORIES.map((category) => {
+    const expected_qty = expectedByCat[category];
+    const descent_detected_qty =
+      params.descentCountsByCat && typeof params.descentCountsByCat[category] === 'number'
+        ? Math.max(0, Math.round(params.descentCountsByCat[category]!))
+        : expected_qty;
+    return {
+      category,
+      expected_qty,
+      descent_detected_qty,
+      difference: descent_detected_qty - expected_qty,
+      confidence: 1,
+      condition_notes: 'Dicatat offline oleh pendaki untuk sinkronisasi & cek fisik pos.',
+    };
+  });
+
+  const extra = Math.max(0, Math.round(params.extraCount ?? 0));
+  const recomputed = recomputeComparisonRows({
+    expectedList: params.expectedWasteList,
+    existingRows: rows,
+    extraItems:
+      extra > 0
+        ? [
+            {
+              id: 'offline-extra-1',
+              category: 'other_waste',
+              item_label: 'Sampah ekstra jalur (Offline)',
+              quantity: extra,
+              notes: 'Dilaporkan offline oleh pendaki.',
+            },
+          ]
+        : [],
+  });
+
+  return {
+    engine: 'Pencatatan Offline Perangkat (Menunggu Sinkronisasi)',
+    analyzed_at: params.analyzedAt ?? new Date().toISOString(),
+    recommended_status: recomputed.suggestedStatus,
+    comparison_rows: recomputed.rows,
+    extra_items_found:
+      extra > 0
+        ? [
+            {
+              id: 'offline-extra-1',
+              category: 'other_waste',
+              item_label: 'Sampah ekstra jalur (Offline)',
+              quantity: extra,
+              notes: 'Dilaporkan offline oleh pendaki.',
+            },
+          ]
+        : [],
+    ai_explanation:
+      'Data turun dicatat langsung di perangkat saat mode offline dan siap diverifikasi oleh Petugas Pos.',
+    lighting_or_damage_flags: ['Mode Offline · Menunggu Sinkronisasi'],
+  };
+}
+
+export interface ActivityMonthBucket {
+  key: string; // 'YYYY-MM'
+  monthIndex: number;
+  year: number;
+  labelId: string;
+  labelEn: string;
+  count: number;
+  isCurrent: boolean;
+}
+
+const MONTH_SHORT_ID = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+const MONTH_SHORT_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export function buildActivityMonthBuckets(params: {
+  sessions: GroupVerificationSession[];
+  isDemo?: boolean;
+  referenceDate?: Date;
+}): ActivityMonthBucket[] {
+  const ref = params.referenceDate ?? new Date();
+  const buckets: ActivityMonthBucket[] = [];
+  const demoBaseline: Record<number, number> = {
+    5: 1,
+    6: 2,
+    7: 1,
+    8: 3,
+    9: 2,
+    10: 3,
+  };
+
+  for (let offset = 5; offset >= 0; offset -= 1) {
+    const d = new Date(ref.getFullYear(), ref.getMonth() - offset, 1);
+    const y = d.getFullYear();
+    const m = d.getMonth();
+    const key = `${y}-${String(m + 1).padStart(2, '0')}`;
+    const liveCount = params.sessions.filter((s) => {
+      if (s.is_sample) return false;
+      const sd = new Date(s.created_at);
+      return !Number.isNaN(sd.getTime()) && sd.getFullYear() === y && sd.getMonth() === m;
+    }).length;
+    const base = params.isDemo ? demoBaseline[m] ?? 0 : 0;
+    buckets.push({
+      key,
+      monthIndex: m,
+      year: y,
+      labelId: MONTH_SHORT_ID[m] ?? 'Nov',
+      labelEn: MONTH_SHORT_EN[m] ?? 'Nov',
+      count: base + liveCount,
+      isCurrent: offset === 0,
+    });
+  }
+  return buckets;
+}
+
+export function filterSessionsByActivityMonth(
+  sessions: GroupVerificationSession[],
+  selectedMonthKey: string
+): GroupVerificationSession[] {
+  if (!selectedMonthKey || selectedMonthKey === 'all') {
+    return sessions;
+  }
+  const [yStr, mStr] = selectedMonthKey.split('-');
+  const targetYear = Number(yStr);
+  const targetMonth = Number(mStr) - 1;
+  if (!targetYear || Number.isNaN(targetMonth)) return sessions;
+
+  return sessions.filter((s) => {
+    const d = new Date(s.created_at);
+    return !Number.isNaN(d.getTime()) && d.getFullYear() === targetYear && d.getMonth() === targetMonth;
+  });
+}
+
+export interface SessionAutocompleteMatch {
+  session: GroupVerificationSession;
+  primaryCode: string;
+  matchedField: 'descent_code' | 'checkin_code' | 'hiker_id' | 'group_name' | 'mountain_trail';
+  score: number;
+}
+
+/**
+ * Search-engine-style autocomplete for basecamp manual code & hiker lookup.
+ * Typing "HG-N" immediately ranks matching "HG-NAIK-..." codes first.
+ */
+export function searchSessionsAutocomplete(
+  sessions: GroupVerificationSession[],
+  rawQuery: string,
+  limit = 8
+): SessionAutocompleteMatch[] {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return [];
+  const normQ = q.replace(/[^a-z0-9]/g, '');
+
+  const scored: SessionAutocompleteMatch[] = [];
+
+  for (const session of sessions) {
+    const descentCode = (session.descent_code ?? '').toLowerCase();
+    const checkinCode = (session.checkin_code ?? '').toLowerCase();
+    const hikerId = (session.hiker_id ?? '').toLowerCase();
+    const groupName = (session.group_name ?? '').toLowerCase();
+    const mountainTrail = [
+      session.mountain_name,
+      session.trail_name,
+      session.entry_post,
+      session.exit_post,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+
+    let score = 0;
+    let matchedField: SessionAutocompleteMatch['matchedField'] = 'mountain_trail';
+    let primaryCode =
+      session.descent_code || session.checkin_code || session.hiker_id || session.id.slice(0, 8);
+
+    const normDescent = descentCode.replace(/[^a-z0-9]/g, '');
+    const normCheckin = checkinCode.replace(/[^a-z0-9]/g, '');
+    const normHiker = hikerId.replace(/[^a-z0-9]/g, '');
+
+    if (descentCode && (descentCode.startsWith(q) || (normQ && normDescent.startsWith(normQ)))) {
+      score = 120;
+      matchedField = 'descent_code';
+      primaryCode = session.descent_code!;
+    } else if (checkinCode && (checkinCode.startsWith(q) || (normQ && normCheckin.startsWith(normQ)))) {
+      score = 115;
+      matchedField = 'checkin_code';
+      primaryCode = session.checkin_code!;
+    } else if (hikerId && (hikerId.startsWith(q) || (normQ && normHiker.startsWith(normQ)))) {
+      score = 105;
+      matchedField = 'hiker_id';
+      primaryCode = session.hiker_id!;
+    } else if (descentCode && descentCode.includes(q)) {
+      score = 95;
+      matchedField = 'descent_code';
+      primaryCode = session.descent_code!;
+    } else if (checkinCode && checkinCode.includes(q)) {
+      score = 90;
+      matchedField = 'checkin_code';
+      primaryCode = session.checkin_code!;
+    } else if (hikerId && hikerId.includes(q)) {
+      score = 80;
+      matchedField = 'hiker_id';
+      primaryCode = session.hiker_id!;
+    } else if (groupName.includes(q)) {
+      score = 65;
+      matchedField = 'group_name';
+    } else if (mountainTrail.includes(q)) {
+      score = 50;
+      matchedField = 'mountain_trail';
+    }
+
+    if (score > 0) {
+      // Slight priority boost for live non-sample and awaiting-verification sessions
+      if (!session.is_sample) score += 10;
+      if (session.expedition_stage === 'DESCENT_ANALYZED') score += 5;
+      if (session.expedition_stage === 'QR_CHECKIN_ISSUED') score += 4;
+      if (session.expedition_stage === 'ACTIVE_HIKING') score += 3;
+      scored.push({ session, primaryCode, matchedField, score });
+    }
+  }
+
+  return scored
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return b.session.verified_at.localeCompare(a.session.verified_at);
+    })
+    .slice(0, limit);
+}
+
+/**
+ * Tiered multi-hike safe session matcher:
+ * 1) Exact session_id match (prevents cross-hike mixups on accounts with multiple hikes)
+ * 2) Exact checkin_code or descent_code match
+ * 3) Fallback hiker_id match preferring active/most-recent hike
+ */
+export function findSessionExactOrFallback(params: {
+  sessions: GroupVerificationSession[];
+  sessionId?: string;
+  checkinCode?: string;
+  descentCode?: string;
+  hikerId?: string;
+  identifier?: string;
+  preferStage?: 'CHECKIN' | 'DESCENT';
+}): GroupVerificationSession | null {
+  const { sessions, sessionId, checkinCode, descentCode, hikerId, identifier, preferStage } = params;
+
+  // Tier 1: Exact session_id
+  if (sessionId) {
+    const exactId = sessions.find((s) => s.id === sessionId);
+    if (exactId) return exactId;
+  }
+
+  // Tier 2: Exact trip code (HG-NAIK / HG-TURUN)
+  if (descentCode) {
+    const upper = descentCode.trim().toUpperCase();
+    const byDescent = sessions.find((s) => s.descent_code?.toUpperCase() === upper);
+    if (byDescent) return byDescent;
+  }
+  if (checkinCode) {
+    const upper = checkinCode.trim().toUpperCase();
+    const byCheckin = sessions.find((s) => s.checkin_code?.toUpperCase() === upper);
+    if (byCheckin) return byCheckin;
+  }
+
+  // Tier 3: Manual identifier lookup (exact trip code / digest / id first, before hiker_id)
+  if (identifier) {
+    const upper = identifier.trim().toUpperCase();
+    const norm = upper.replace(/[^A-Z0-9]/g, '');
+    const exactCodeMatch = sessions.find((s) => {
+      const codeFields = [s.descent_code, s.checkin_code, s.id, s.descent_qr_digest, s.checkin_qr_digest];
+      return codeFields.some((c) => {
+        if (!c) return false;
+        const u = c.toUpperCase();
+        return u === upper || (norm.length >= 4 && u.replace(/[^A-Z0-9]/g, '') === norm);
+      });
+    });
+    if (exactCodeMatch) return exactCodeMatch;
+
+    const hikerMatches = sessions.filter((s) => {
+      if (!s.hiker_id) return false;
+      const u = s.hiker_id.toUpperCase();
+      return u === upper || (norm.length >= 4 && u.replace(/[^A-Z0-9]/g, '') === norm);
+    });
+    if (hikerMatches.length > 0) {
+      return pickBestHikerSession(hikerMatches, preferStage);
+    }
+    return null;
+  }
+
+  // Tier 4: Hiker ID fallback (only when session_id & trip code were not found locally)
+  if (hikerId) {
+    const upper = hikerId.trim().toUpperCase();
+    const hikerMatches = sessions.filter((s) => s.hiker_id?.toUpperCase() === upper);
+    if (hikerMatches.length > 0) {
+      return pickBestHikerSession(hikerMatches, preferStage);
+    }
+  }
+
+  return null;
+}
+
+function pickBestHikerSession(
+  matches: GroupVerificationSession[],
+  preferStage?: 'CHECKIN' | 'DESCENT'
+): GroupVerificationSession {
+  const sorted = [...matches].sort((a, b) => {
+    const scoreOf = (s: GroupVerificationSession) => {
+      if (preferStage === 'DESCENT') {
+        if (s.expedition_stage === 'DESCENT_ANALYZED') return 5;
+        if (s.expedition_stage === 'ACTIVE_HIKING') return 4;
+        if (s.expedition_stage === 'QR_CHECKIN_ISSUED') return 3;
+        return 1;
+      }
+      if (preferStage === 'CHECKIN') {
+        if (s.expedition_stage === 'QR_CHECKIN_ISSUED') return 5;
+        if (s.expedition_stage === 'ACTIVE_HIKING') return 4;
+        if (s.expedition_stage === 'DESCENT_ANALYZED') return 3;
+        return 1;
+      }
+      if (s.expedition_stage === 'DESCENT_ANALYZED') return 4;
+      if (s.expedition_stage === 'QR_CHECKIN_ISSUED') return 3;
+      if (s.expedition_stage === 'ACTIVE_HIKING') return 2;
+      return 1;
+    };
+    const diff = scoreOf(b) - scoreOf(a);
+    if (diff !== 0) return diff;
+    return b.verified_at.localeCompare(a.verified_at);
+  });
+  return sorted[0];
+}
+
 export interface WasteCompositionStat {
   category: WasteCategoryId;
   label: string;
@@ -511,7 +1008,7 @@ export const SAMPLE_PROTOTYPE_SESSIONS: GroupVerificationSession[] = [
     checkin_photo_url: null,
     descent_photo_url: null,
     checkin_analysis: {
-      engine: 'Gemini Multimodal Vision (Sampel)',
+      engine: 'Analisis Foto Otomatis (Sampel)',
       analyzed_at: '2026-11-21T06:30:00.000Z',
       expected_waste_list: [
         {
@@ -600,7 +1097,7 @@ export const SAMPLE_PROTOTYPE_SESSIONS: GroupVerificationSession[] = [
       },
     ],
     descent_analysis: {
-      engine: 'Gemini Multimodal Vision (Sampel)',
+      engine: 'Analisis Foto Otomatis (Sampel)',
       analyzed_at: '2026-11-22T15:10:00.000Z',
       recommended_status: 'Match',
       comparison_rows: [
@@ -699,7 +1196,7 @@ export const SAMPLE_PROTOTYPE_SESSIONS: GroupVerificationSession[] = [
       },
     ],
     descent_analysis: {
-      engine: 'Gemini Multimodal Vision (Sampel)',
+      engine: 'Analisis Foto Otomatis (Sampel)',
       analyzed_at: '2026-11-22T14:00:00.000Z',
       recommended_status: 'Review',
       comparison_rows: [
@@ -798,7 +1295,7 @@ export const SAMPLE_PROTOTYPE_SESSIONS: GroupVerificationSession[] = [
       },
     ],
     descent_analysis: {
-      engine: 'Gemini Multimodal Vision (Sampel)',
+      engine: 'Analisis Foto Otomatis (Sampel)',
       analyzed_at: '2026-11-22T16:40:00.000Z',
       recommended_status: 'Plus-One',
       comparison_rows: [

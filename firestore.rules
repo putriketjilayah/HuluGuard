@@ -12,6 +12,12 @@ service cloud.firestore {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
+    function isAdmin() {
+      return isAuthenticated()
+        && request.auth.token.email == 'putriketjilayah@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && !id.matches('.*[/\\\\].*');
     }
@@ -30,8 +36,13 @@ service cloud.firestore {
 
     function isOfficer() {
       return isAuthenticated()
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && callerRole() == 'PETUGAS';
+        && (
+          isAdmin()
+          || (
+            exists(/databases/$(database)/documents/users/$(request.auth.uid))
+            && callerRole() == 'PETUGAS'
+          )
+        );
     }
 
     function isValidUserPublicProfile(data, userId) {
@@ -149,7 +160,7 @@ service cloud.firestore {
         && isValidUserPublicProfile(request.resource.data, userId)
         && request.resource.data.createdAt == resource.data.createdAt
         && (
-          (isOwner(userId) && request.resource.data.role == resource.data.role)
+          (isOwner(userId) && (request.resource.data.role == resource.data.role || isAdmin()))
           || (
             isOfficer()
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly([

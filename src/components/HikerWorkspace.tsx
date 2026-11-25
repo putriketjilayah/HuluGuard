@@ -27,15 +27,17 @@ import {
   RefreshCw,
   Settings,
   Shield,
+  ShieldCheck,
   Star,
   Trash2,
   User,
-  Users,
   Wifi,
   WifiOff,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import { MOUNTAIN_REGISTRY } from '../constants/mountains';
+import { LanguageSwitchButton, useAppLocale } from '../i18n/appLocale';
 import {
   analyzeCheckinPhotoWithGemini,
   analyzeDescentPhotoWithGemini,
@@ -60,8 +62,12 @@ import {
   SAMPLE_PROTOTYPE_SESSIONS,
   WASTE_CATEGORIES,
   WASTE_CATEGORY_META,
+  buildActivityMonthBuckets,
+  buildDetailedShortfallReport,
   buildDiscrepancyHighlights,
+  buildOfflineDescentAnalysis,
   computeHikerTrustScore,
+  filterSessionsByActivityMonth,
   getTrustScoreBand,
   sumExpectedByCategory,
 } from '../utils/prototypeDomain';
@@ -70,10 +76,10 @@ import {
   buildDescentQrPayload,
   generateHikerUniqueId,
 } from '../utils/prototypeQr';
-import { CommunityWorkspaceTab } from './CommunityWorkspaceTab';
 import { HikerCameraModal } from './HikerCameraModal';
 import { HuluGuardLogo } from './HuluGuardLogo';
 import { PrototypeQrCard } from './PrototypeQrCard';
+import { ZoomablePhotoViewer } from './ZoomablePhotoViewer';
 
 interface HikerWorkspaceProps {
   authSession: PrototypeAuthSession;
@@ -188,22 +194,26 @@ export function HikerWorkspace({
   savedLiveSessions,
   isOnline,
   notifications,
-  communityPosts,
-  stewardsLeaderboard,
   onMarkAllNotificationsRead,
   onUpsertSession,
   onAddNotification,
   onUpdateProfile,
-  onCreateCommunityPost,
-  onToggleCommunitySupport,
   onClearCompletedPhotos,
   onDeleteAccount,
   onLogout,
 }: HikerWorkspaceProps) {
+  const { locale, tr } = useAppLocale();
   const [activeTab, setActiveTab] = useState<HikerBottomTab>('dashboard');
   const [inDocumentationFlow, setInDocumentationFlow] = useState(false);
   const [docStep, setDocStep] = useState<DocumentationStep>(1);
   const [exitPostBySession, setExitPostBySession] = useState<Record<string, string>>({});
+  const [selectedActivityMonth, setSelectedActivityMonth] = useState<string>('all');
+  const [zoomGallery, setZoomGallery] = useState<{
+    images: string[];
+    initialIndex: number;
+    title: string;
+    subtitle?: string;
+  } | null>(null);
 
   // Notification drawer state
   const [showNotificationsDrawer, setShowNotificationsDrawer] = useState(false);
@@ -230,9 +240,10 @@ export function HikerWorkspace({
   const [manualTrailName, setManualTrailName] = useState('');
 
   const [checkinPhotoUrls, setCheckinPhotoUrls] = useState<string[]>([]);
-  const [checkinPhotoInfo, setCheckinPhotoInfo] = useState<string | null>(null);
+  const [, setCheckinPhotoInfo] = useState<string | null>(null);
   const [isAnalyzingCheckin, setIsAnalyzingCheckin] = useState(false);
   const [checkinError, setCheckinError] = useState<string | null>(null);
+  const [offlineCheckinNotice, setOfflineCheckinNotice] = useState<string | null>(null);
   const [checkinAnalysis, setCheckinAnalysis] = useState<CheckinVisionAnalysis | null>(null);
   const [expectedWasteList, setExpectedWasteList] = useState<ExpectedWasteEntry[]>([]);
   const [excludedReusableGear, setExcludedReusableGear] = useState<ExcludedReusableGear[]>([]);
@@ -250,6 +261,7 @@ export function HikerWorkspace({
   const [stagedDescentBySession, setStagedDescentBySession] = useState<Record<string, string[]>>({});
   const [isAnalyzingDescentId, setIsAnalyzingDescentId] = useState<string | null>(null);
   const [descentError, setDescentError] = useState<string | null>(null);
+  const [offlineDescentNotice, setOfflineDescentNotice] = useState<string | null>(null);
   const [lastDescentAttempt, setLastDescentAttempt] = useState<{
     sessionId: string;
     photoDataUrls: string[];
@@ -303,9 +315,11 @@ export function HikerWorkspace({
       const st = event.state as Partial<typeof initialSnap> | null;
       isRestoringHistoryRef.current = true;
       if (st && st.hgRole === 'PENDAKI') {
+        const safeTab: HikerBottomTab =
+          st.tab && st.tab !== 'komunitas' ? st.tab : 'dashboard';
         const nextSnap = {
           hgRole: 'PENDAKI' as const,
-          tab: st.tab ?? 'dashboard',
+          tab: safeTab,
           doc: Boolean(st.doc),
           docStep: (st.docStep ?? 1) as DocumentationStep,
           historyId: st.historyId ?? null,
@@ -372,15 +386,23 @@ export function HikerWorkspace({
 
   const hikerUniqueId = authSession.hiker_id ?? generateHikerUniqueId();
 
-  // Strictly scope live hikes to this hiker account
+  // Strictly scope live hikes to this hiker account across all devices
   const hikerLiveSessions = useMemo(
     () =>
       savedLiveSessions.filter(
         (s) =>
           (s.hiker_email && s.hiker_email.toLowerCase() === authSession.email.toLowerCase()) ||
-          s.hiker_id === hikerUniqueId
+          s.hiker_id === hikerUniqueId ||
+          (Boolean(s.owner_uid) &&
+            (s.owner_uid === authSession.firebase_uid || s.owner_uid === authSession.user_id))
       ),
-    [savedLiveSessions, authSession.email, hikerUniqueId]
+    [
+      savedLiveSessions,
+      authSession.email,
+      authSession.firebase_uid,
+      authSession.user_id,
+      hikerUniqueId,
+    ]
   );
 
   // Demo account keeps showcase sample items in Riwayat; newly signed-up accounts stay 100% clean
@@ -424,37 +446,24 @@ export function HikerWorkspace({
     ? 12 + hikerLiveSessions.length
     : hikerLiveSessions.length;
 
-  const monthlyActivity = useMemo(() => {
-    if (authSession.is_demo) {
-      return [
-        { label: 'Jun', count: 1, active: false },
-        { label: 'Jul', count: 2, active: false },
-        { label: 'Agu', count: 1, active: false },
-        { label: 'Sep', count: 3, active: false },
-        { label: 'Okt', count: 2, active: false },
-        { label: 'Nov', count: 3 + hikerLiveSessions.length, active: true },
-      ];
-    }
-    const baseMonths = [
-      { label: 'Jun', monthIndex: 5 },
-      { label: 'Jul', monthIndex: 6 },
-      { label: 'Agu', monthIndex: 7 },
-      { label: 'Sep', monthIndex: 8 },
-      { label: 'Okt', monthIndex: 9 },
-      { label: 'Nov', monthIndex: 10 },
-    ];
-    return baseMonths.map((m, idx) => {
-      const count = hikerLiveSessions.filter((s) => {
-        const d = new Date(s.created_at);
-        return !Number.isNaN(d.getTime()) && d.getMonth() === m.monthIndex;
-      }).length;
-      return {
-        label: m.label,
-        count,
-        active: idx === baseMonths.length - 1,
-      };
-    });
-  }, [authSession.is_demo, hikerLiveSessions]);
+  const monthlyActivity = useMemo(
+    () =>
+      buildActivityMonthBuckets({
+        sessions: hikerLiveSessions,
+        isDemo: authSession.is_demo,
+      }),
+    [hikerLiveSessions, authSession.is_demo]
+  );
+
+  const filteredActivitySessions = useMemo(
+    () => filterSessionsByActivityMonth(visibleHistorySessions, selectedActivityMonth),
+    [visibleHistorySessions, selectedActivityMonth]
+  );
+
+  const selectedMonthBucket = useMemo(
+    () => monthlyActivity.find((m) => m.key === selectedActivityMonth) ?? null,
+    [monthlyActivity, selectedActivityMonth]
+  );
 
   const maxActivity = useMemo(
     () => Math.max(3, ...monthlyActivity.map((m) => m.count)),
@@ -523,6 +532,7 @@ export function HikerWorkspace({
     setCheckinPhotoUrls([]);
     setCheckinPhotoInfo(null);
     setCheckinError(null);
+    setOfflineCheckinNotice(null);
     setCheckinAnalysis(null);
     setExpectedWasteList([]);
     setExcludedReusableGear([]);
@@ -554,9 +564,24 @@ export function HikerWorkspace({
   const processCheckinImages = async (urlsToAnalyze: string[]) => {
     if (urlsToAnalyze.length === 0) return;
     setDocStep(2);
-    setIsAnalyzingCheckin(true);
     setCheckinError(null);
+    setOfflineCheckinNotice(null);
 
+    // Offline-first architecture: NEVER attempt remote AI/vision analysis when offline.
+    const currentlyOffline =
+      !isOnline || (typeof navigator !== 'undefined' && !navigator.onLine);
+    if (currentlyOffline) {
+      setIsAnalyzingCheckin(false);
+      setOfflineCheckinNotice(
+        tr(
+          'Mode Offline Aktif — Foto tersimpan aman di perangkat. Analisis foto otomatis akan diproses & disinkronkan saat koneksi kembali. Kamu tetap bisa mencatat item manual dan langsung membuat QR Check-in sekarang.',
+          'Offline Mode Active — Photos are saved safely on your device. Automatic photo analysis will run and sync once you are back online. You can still add items manually and generate your Check-in QR now.'
+        )
+      );
+      return;
+    }
+
+    setIsAnalyzingCheckin(true);
     const result = await analyzeCheckinPhotoWithGemini({
       imageDataUrls: urlsToAnalyze,
       imageDataUrl: urlsToAnalyze[0],
@@ -567,6 +592,15 @@ export function HikerWorkspace({
     setIsAnalyzingCheckin(false);
 
     if (!result.ok) {
+      if (result.offline) {
+        setOfflineCheckinNotice(
+          tr(
+            'Mode Offline Aktif — Foto tersimpan aman di perangkat. Analisis foto akan diproses saat koneksi kembali; kamu tetap bisa menambah item manual & membuat QR Check-in.',
+            'Offline Mode Active — Photos are safely saved on device. Photo analysis will process when connection returns; you can still add items manually and create your Check-in QR.'
+          )
+        );
+        return;
+      }
       setCheckinError(result.errorMessage);
       return;
     }
@@ -578,6 +612,8 @@ export function HikerWorkspace({
 
   const handleSaveCheckinAndIssueQr = async () => {
     const now = new Date().toISOString();
+    const currentlyOffline =
+      !isOnline || (typeof navigator !== 'undefined' && !navigator.onLine);
     const qr = buildCheckinQrPayload({
       sessionId: draftSessionId,
       hikerId: hikerUniqueId,
@@ -624,6 +660,8 @@ export function HikerWorkspace({
       ranger_note: '',
       cleared_at: null,
       is_sample: false,
+      pending_sync: currentlyOffline,
+      offline_pending_vision: Boolean(offlineCheckinNotice || currentlyOffline),
       created_at: now,
       verified_at: now,
     };
@@ -639,6 +677,7 @@ export function HikerWorkspace({
       [sessionId]: [...(prev[sessionId] ?? []), ...newUrls].slice(0, 6),
     }));
     setDescentError(null);
+    setOfflineDescentNotice(null);
   };
 
   const processDescentImagesForSession = async (
@@ -650,9 +689,80 @@ export function HikerWorkspace({
       sessionId: targetSession.id,
       photoDataUrls: descentDataUrls,
     });
-    setIsAnalyzingDescentId(targetSession.id);
     setDescentError(null);
+    setOfflineDescentNotice(null);
 
+    const rawExit = (exitPostBySession[targetSession.id] ?? '').trim();
+    const resolvedExitPost = rawExit
+      ? rawExit.toLowerCase().startsWith('pos')
+        ? rawExit
+        : `Pos ${rawExit}`
+      : targetSession.exit_post || targetSession.entry_post || `Pos ${targetSession.trail_name}`;
+
+    const saveOfflineDescentRecord = async () => {
+      const nowIso = new Date().toISOString();
+      const offlineAnalysis = buildOfflineDescentAnalysis({
+        expectedWasteList: targetSession.expected_waste_list,
+        analyzedAt: nowIso,
+      });
+      const descentQr = buildDescentQrPayload({
+        sessionId: targetSession.id,
+        hikerId: targetSession.hiker_id ?? hikerUniqueId,
+        hikerName: targetSession.group_name,
+        mountainName: targetSession.mountain_name,
+        trailName: targetSession.trail_name,
+        recommendedStatus: offlineAnalysis.recommended_status,
+        comparisonRows: offlineAnalysis.comparison_rows,
+        extraCount: 0,
+        issuedAt: nowIso,
+      });
+
+      const updatedRecord: GroupVerificationSession = {
+        ...targetSession,
+        exit_post: resolvedExitPost,
+        descent_code: descentQr.uniqueCode,
+        descent_photo_url: descentDataUrls[0] ?? null,
+        descent_photo_urls: descentDataUrls,
+        descent_analysis: offlineAnalysis,
+        descent_qr_payload: descentQr.payloadJson,
+        descent_qr_digest: descentQr.digest,
+        ai_recommended_status: offlineAnalysis.recommended_status,
+        final_status: offlineAnalysis.recommended_status,
+        expedition_stage: 'DESCENT_ANALYZED',
+        pending_sync: true,
+        offline_pending_vision: true,
+        verified_at: nowIso,
+      };
+
+      await onUpsertSession(updatedRecord);
+      setStagedDescentBySession((prev) => {
+        const next = { ...prev };
+        delete next[targetSession.id];
+        return next;
+      });
+      setOfflineDescentNotice(
+        tr(
+          'Mode Offline Aktif — Foto sampah turun tersimpan di perangkat dan QR Code Turun sudah siap ditunjukkan ke Petugas Basecamp. Analisis foto & sinkronisasi akan diproses saat sinyal kembali.',
+          'Offline Mode Active — Descent photos are saved on your device and your Descent QR Code is ready to show to the Basecamp Officer. Photo analysis and sync will complete once signal returns.'
+        )
+      );
+      setToastNotice(
+        tr(
+          `Foto turun tersimpan offline. Kode Turun ${descentQr.uniqueCode} siap dipindai Petugas.`,
+          `Descent photos saved offline. Descent code ${descentQr.uniqueCode} is ready for Officer scan.`
+        )
+      );
+    };
+
+    // Offline-first guard: never attempt AI vision call when offline
+    const currentlyOffline =
+      !isOnline || (typeof navigator !== 'undefined' && !navigator.onLine);
+    if (currentlyOffline) {
+      await saveOfflineDescentRecord();
+      return;
+    }
+
+    setIsAnalyzingDescentId(targetSession.id);
     const checkinPhotos = getSessionCheckinPhotos(targetSession);
     const result = await analyzeDescentPhotoWithGemini({
       descentImageDataUrls: descentDataUrls,
@@ -667,6 +777,10 @@ export function HikerWorkspace({
     setIsAnalyzingDescentId(null);
 
     if (!result.ok) {
+      if (result.offline) {
+        await saveOfflineDescentRecord();
+        return;
+      }
       setDescentError(result.errorMessage);
       return;
     }
@@ -687,13 +801,6 @@ export function HikerWorkspace({
       issuedAt: result.analysis.analyzed_at,
     });
 
-    const rawExit = (exitPostBySession[targetSession.id] ?? '').trim();
-    const resolvedExitPost = rawExit
-      ? rawExit.toLowerCase().startsWith('pos')
-        ? rawExit
-        : `Pos ${rawExit}`
-      : targetSession.exit_post || targetSession.entry_post || `Pos ${targetSession.trail_name}`;
-
     const nowIso = new Date().toISOString();
     const updatedRecord: GroupVerificationSession = {
       ...targetSession,
@@ -707,6 +814,8 @@ export function HikerWorkspace({
       ai_recommended_status: result.analysis.recommended_status,
       final_status: result.analysis.recommended_status,
       expedition_stage: 'DESCENT_ANALYZED',
+      pending_sync: false,
+      offline_pending_vision: false,
       verified_at: nowIso,
     };
 
@@ -838,6 +947,19 @@ export function HikerWorkspace({
           />
         )}
 
+        {zoomGallery && (
+          <ZoomablePhotoViewer
+            photos={zoomGallery.images}
+            initialIndex={zoomGallery.initialIndex}
+            title={
+              zoomGallery.subtitle
+                ? `${zoomGallery.title} · ${zoomGallery.subtitle}`
+                : zoomGallery.title
+            }
+            onClose={() => setZoomGallery(null)}
+          />
+        )}
+
         <div className="mx-auto flex min-h-dvh w-full max-w-3xl flex-col bg-[#F8F9F5] px-4 py-5 sm:min-h-[820px] sm:rounded-3xl sm:border sm:border-[#DCE3D6] sm:px-6 sm:shadow-sm">
           {/* Header Dokumentasi */}
           <header className="flex items-center justify-between gap-2">
@@ -845,20 +967,33 @@ export function HikerWorkspace({
               <button
                 type="button"
                 onClick={() => setInDocumentationFlow(false)}
-                aria-label="Kembali ke Dashboard"
+                aria-label={tr('Kembali ke Dashboard', 'Back to Dashboard')}
                 className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#DCE3D6] bg-white text-[#1B3B2B] hover:bg-[#E8F0E4]"
               >
                 <ArrowLeft className="h-4 w-4" aria-hidden="true" />
               </button>
               <div>
-                <h1 className="text-base font-bold text-[#1B3B2B]">Dokumentasi</h1>
-                <p className="text-xs text-[#5C6F63]">Pendakian baru · {hikerUniqueId}</p>
+                <h1 className="text-base font-bold text-[#1B3B2B]">
+                  {tr('Dokumentasi', 'Documentation')}
+                </h1>
+                <p className="text-xs text-[#5C6F63]">
+                  {tr('Pendakian baru', 'New hike')} · {hikerUniqueId}
+                </p>
               </div>
             </div>
 
-            <span className="rounded-lg bg-[#E8F0E4] px-2.5 py-1 font-mono text-[10px] font-bold text-[#1B3B2B]">
-              {isOnline ? 'ONLINE' : 'OFFLINE'}
-            </span>
+            <div className="flex items-center gap-1.5">
+              <LanguageSwitchButton compact />
+              <span
+                className={`rounded-lg px-2.5 py-1 font-mono text-[10px] font-bold ${
+                  isOnline
+                    ? 'bg-[#E8F0E4] text-[#1B3B2B]'
+                    : 'border border-[#D9B88F] bg-[#FFF8EB] text-[#8C5A2B]'
+                }`}
+              >
+                {isOnline ? 'ONLINE' : 'OFFLINE'}
+              </span>
+            </div>
           </header>
 
           {/* 3-Step Horizontal Bar (Clean labels without leading numbers) */}
@@ -997,13 +1132,31 @@ export function HikerWorkspace({
                       {checkinPhotoUrls.map((url, idx) => (
                         <div
                           key={`${idx}-${url.slice(0, 24)}`}
-                          className="relative aspect-square overflow-hidden rounded-xl border border-[#C8E3A6]/35 bg-[#163124]"
+                          className="group relative aspect-square overflow-hidden rounded-xl border border-[#C8E3A6]/35 bg-[#163124]"
                         >
-                          <img
-                            src={url}
-                            alt={`Foto bawaan ${idx + 1}`}
-                            className="h-full w-full object-cover"
-                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setZoomGallery({
+                                images: checkinPhotoUrls,
+                                initialIndex: idx,
+                                title: tr('Foto Bawaan Sebelum Mendaki', 'Pre-Hike Gear Photos'),
+                                subtitle: `${resolvedMountainName} · ${resolvedTrailName}`,
+                              })
+                            }
+                            aria-label={tr(`Perbesar foto bawaan ${idx + 1}`, `Zoom gear photo ${idx + 1}`)}
+                            className="block h-full w-full"
+                          >
+                            <img
+                              src={url}
+                              alt={`Foto bawaan ${idx + 1}`}
+                              className="h-full w-full object-cover transition group-hover:scale-105"
+                            />
+                            <span className="absolute bottom-1 left-1 inline-flex items-center gap-1 rounded-md bg-[#0F2419]/80 px-1.5 py-0.5 text-[9px] font-bold text-[#C8E3A6]">
+                              <ZoomIn className="h-2.5 w-2.5" aria-hidden="true" />
+                              <span>Zoom</span>
+                            </span>
+                          </button>
                           <button
                             type="button"
                             aria-label={`Hapus foto ${idx + 1}`}
@@ -1142,18 +1295,43 @@ export function HikerWorkspace({
               {checkinPhotoUrls.length > 0 && (
                 <div className="grid grid-cols-3 gap-2">
                   {checkinPhotoUrls.map((url, idx) => (
-                    <div
+                    <button
                       key={`${idx}-${url.slice(0, 20)}`}
-                      className="overflow-hidden rounded-xl border border-[#DCE3D6] bg-[#1B3B2B]"
+                      type="button"
+                      onClick={() =>
+                        setZoomGallery({
+                          images: checkinPhotoUrls,
+                          initialIndex: idx,
+                          title: tr('Foto Check-in Bawaan', 'Check-in Gear Photos'),
+                          subtitle: `${resolvedMountainName} · ${resolvedTrailName}`,
+                        })
+                      }
+                      className="group relative overflow-hidden rounded-xl border border-[#DCE3D6] bg-[#1B3B2B] text-left"
                     >
                       <img
                         src={url}
                         alt={`Foto check-in ${idx + 1}`}
                         referrerPolicy="no-referrer"
-                        className="h-24 w-full object-cover"
+                        className="h-24 w-full object-cover transition group-hover:scale-105"
                       />
-                    </div>
+                      <span className="absolute bottom-1 right-1 inline-flex items-center gap-1 rounded-md bg-[#0F2419]/80 px-1.5 py-0.5 text-[9px] font-bold text-[#F8F9F5]">
+                        <ZoomIn className="h-2.5 w-2.5" aria-hidden="true" />
+                        <span>Zoom</span>
+                      </span>
+                    </button>
                   ))}
+                </div>
+              )}
+
+              {offlineCheckinNotice && (
+                <div className="flex items-start gap-2.5 rounded-2xl border border-[#D9B88F] bg-[#FFF8EB] p-3.5 text-xs text-[#6E451E]">
+                  <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-[#8C5A2B]" aria-hidden="true" />
+                  <div className="space-y-1">
+                    <p className="font-bold text-[#5A3716]">
+                      {tr('Tersimpan Offline · Siap Lanjut', 'Saved Offline · Ready to Continue')}
+                    </p>
+                    <p className="leading-relaxed">{offlineCheckinNotice}</p>
+                  </div>
                 </div>
               )}
 
@@ -1457,23 +1635,35 @@ export function HikerWorkspace({
         />
       )}
 
+      {zoomGallery && (
+        <ZoomablePhotoViewer
+          photos={zoomGallery.images}
+          initialIndex={zoomGallery.initialIndex}
+          title={
+            zoomGallery.subtitle
+              ? `${zoomGallery.title} · ${zoomGallery.subtitle}`
+              : zoomGallery.title
+          }
+          onClose={() => setZoomGallery(null)}
+        />
+      )}
+
       <div className="mx-auto flex min-h-dvh w-full max-w-4xl flex-col justify-between bg-[#F8F9F5] md:min-h-[820px] md:overflow-hidden md:rounded-3xl md:border md:border-[#DCE3D6] md:shadow-sm">
         <div className="flex-1 space-y-5 overflow-y-auto px-4 pb-6 pt-4 sm:px-6 sm:pt-5">
-          {/* Header Top (3-Zone Contract on Desktop/Tablet) */}
-          <header className="flex items-center justify-between gap-4 border-b border-[#E3E7DE] pb-3.5">
+          {/* Header Top (3-Zone Contract on Desktop/Tablet — Community temporarily hidden) */}
+          <header className="flex items-center justify-between gap-3 border-b border-[#E3E7DE] pb-3.5">
             <HuluGuardLogo size="sm" />
 
             <nav
-              aria-label="Navigasi Desktop Pendaki"
+              aria-label={tr('Navigasi Desktop Pendaki', 'Hiker Desktop Navigation')}
               className="hidden md:flex items-center gap-5 text-xs font-semibold text-[#5C6F63]"
             >
               {(
                 [
-                  ['dashboard', 'Dashboard'],
-                  ['riwayat', 'Riwayat'],
-                  ['komunitas', 'Komunitas'],
-                  ['pengaturan', 'Pengaturan'],
-                  ['profil', 'Profil'],
+                  ['dashboard', tr('Dashboard', 'Dashboard')],
+                  ['riwayat', tr('Riwayat', 'History')],
+                  ['pengaturan', tr('Pengaturan', 'Settings')],
+                  ['profil', tr('Profil', 'Profile')],
                 ] as const
               ).map(([tabKey, label]) => {
                 const isSelected = activeTab === tabKey;
@@ -1495,10 +1685,11 @@ export function HikerWorkspace({
             </nav>
 
             <div className="flex items-center gap-2 shrink-0">
+              <LanguageSwitchButton compact />
               <button
                 type="button"
                 onClick={() => setShowNotificationsDrawer((prev) => !prev)}
-                aria-label="Buka notifikasi"
+                aria-label={tr('Buka notifikasi', 'Open notifications')}
                 className="relative inline-flex h-10 w-10 items-center justify-center rounded-full border border-[#DCE3D6] bg-white text-[#1B3B2B] hover:bg-[#E8F0E4]"
               >
                 <Bell className="h-4 w-4" aria-hidden="true" />
@@ -1509,8 +1700,8 @@ export function HikerWorkspace({
               <button
                 type="button"
                 onClick={onLogout}
-                aria-label="Keluar"
-                title="Keluar sesi"
+                aria-label={tr('Keluar', 'Sign out')}
+                title={tr('Keluar sesi', 'Sign out')}
                 className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-[#DCE3D6] bg-white text-[#5C6F63] hover:text-[#B34232]"
               >
                 <LogOut className="h-4 w-4" aria-hidden="true" />
@@ -1603,20 +1794,26 @@ export function HikerWorkspace({
           {/* ================= TAB 1: DASHBOARD PENDAKI ================= */}
           {activeTab === 'dashboard' && (
             <div className="space-y-5">
-              <div className="flex flex-wrap items-end justify-between gap-2">
-                <div>
-                  <h1 className="text-[22px] font-bold leading-snug tracking-tight text-[#1B3B2B]">
-                    Jejak baikmu dimulai di sini.
+              <div className="flex flex-wrap items-end justify-between gap-2.5">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <h1 className="text-[22px] sm:text-[26px] font-extrabold leading-[1.2] tracking-[-0.025em] text-[#1B3B2B] text-balance break-words">
+                    {tr(
+                      'Biar keindahannya nggak berhenti di kita.',
+                      "So the beauty doesn't end with us."
+                    )}
                   </h1>
-                  <p className="mt-0.5 text-xs text-[#5C6F63]">
-                    Setiap langkah, berarti untuk alam ·{' '}
+                  <p className="text-xs leading-relaxed text-[#5C6F63] break-words">
+                    {tr(
+                      'Setiap langkah, berarti untuk alam · ',
+                      'Every step matters for nature · '
+                    )}
                     <span className="font-mono font-semibold text-[#1B3B2B]">
                       {authSession.display_name} ({hikerUniqueId})
                     </span>
                   </p>
                 </div>
                 <span
-                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1 text-xs font-bold ${trustBandInfo.badgeClass}`}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-1 text-xs font-bold ${trustBandInfo.badgeClass}`}
                 >
                   <Star className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
                   <span className="font-mono tabular-nums">{trustSummary.score.toFixed(1)}</span>
@@ -1685,29 +1882,67 @@ export function HikerWorkspace({
 
               {/* Multi-column Responsive Grid on Tablet & Desktop for Activity + Active Hike + CTA */}
               <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
-                {/* Aktivitas Pendakian Bar Chart */}
-                <section className="rounded-2xl border border-[#DCE3D6] bg-white p-4 md:col-span-7">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <h2 className="text-sm font-bold text-[#1B3B2B]">Aktivitas pendakian</h2>
+                {/* Aktivitas Pendakian Interactive Bar Chart + Month Filter */}
+                <section className="rounded-2xl border border-[#DCE3D6] bg-white p-4 md:col-span-7 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <h2 className="text-sm font-bold text-[#1B3B2B]">
+                        {tr('Aktivitas pendakian', 'Hiking activity')}
+                      </h2>
                       <p className="text-[11px] text-[#5C6F63] tabular-nums">
-                        {totalHikesCount} pendakian · Jun – Nov 2026
+                        {selectedMonthBucket
+                          ? tr(
+                              `${filteredActivitySessions.length} pendakian pada ${selectedMonthBucket.labelId} ${selectedMonthBucket.year}`,
+                              `${filteredActivitySessions.length} hikes in ${selectedMonthBucket.labelEn} ${selectedMonthBucket.year}`
+                            )
+                          : tr(
+                              `${filteredActivitySessions.length} catatan tercatat · 6 bulan terakhir`,
+                              `${filteredActivitySessions.length} recorded hikes · Last 6 months`
+                            )}
                       </p>
                     </div>
-                    <span className="inline-flex items-center gap-1 rounded-lg border border-[#DCE3D6] bg-[#F8F9F5] px-2.5 py-1 text-[11px] font-medium text-[#5C6F63]">
-                      <span>6 bulan</span>
-                      <ChevronDown className="h-3 w-3" aria-hidden="true" />
-                    </span>
+                    <div className="relative">
+                      <select
+                        aria-label={tr('Filter bulan aktivitas pendakian', 'Filter hiking activity month')}
+                        value={selectedActivityMonth}
+                        onChange={(e) => setSelectedActivityMonth(e.target.value)}
+                        className="min-h-[34px] cursor-pointer appearance-none rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] pl-3 pr-7 text-[11px] font-bold text-[#1B3B2B] transition hover:border-[#1B3B2B]/50 focus:border-[#1B3B2B] focus:outline-none"
+                      >
+                        <option value="all">{tr('6 bulan terakhir', 'Last 6 months')}</option>
+                        {monthlyActivity.map((m) => (
+                          <option key={m.key} value={m.key}>
+                            {locale === 'en' ? m.labelEn : m.labelId} {m.year} ({m.count})
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown
+                        className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#5C6F63]"
+                        aria-hidden="true"
+                      />
+                    </div>
                   </div>
 
-                  <div className="mt-4 grid grid-cols-6 items-end gap-2 pt-3">
+                  <div className="grid grid-cols-6 items-end gap-2 pt-2">
                     {monthlyActivity.map((bar) => {
+                      const isSelected = selectedActivityMonth === bar.key;
                       const heightPct =
                         bar.count === 0
                           ? 8
                           : Math.max(18, Math.round((bar.count / maxActivity) * 86));
                       return (
-                        <div key={bar.label} className="flex flex-col items-center gap-1.5">
+                        <button
+                          key={bar.key}
+                          type="button"
+                          onClick={() =>
+                            setSelectedActivityMonth((prev) =>
+                              prev === bar.key ? 'all' : bar.key
+                            )
+                          }
+                          aria-pressed={isSelected}
+                          className={`group flex flex-col items-center gap-1.5 rounded-xl p-1 transition ${
+                            isSelected ? 'bg-[#E8F0E4]/80 ring-1 ring-[#1B3B2B]/30' : 'hover:bg-[#F8F9F5]'
+                          }`}
+                        >
                           <span className="font-mono text-[10px] font-bold text-[#5C6F63] tabular-nums">
                             {bar.count}
                           </span>
@@ -1717,23 +1952,88 @@ export function HikerWorkspace({
                               className={`w-6 rounded-t-lg transition-all ${
                                 bar.count === 0
                                   ? 'bg-[#E8F0E4]'
-                                  : bar.active
+                                  : isSelected
                                   ? 'bg-[#1B3B2B]'
-                                  : 'bg-[#C4D6B6]'
+                                  : selectedActivityMonth === 'all' && bar.isCurrent
+                                  ? 'bg-[#1B3B2B]'
+                                  : 'bg-[#C4D6B6] group-hover:bg-[#8FB37C]'
                               }`}
                             />
                           </div>
                           <span
                             className={`text-[10px] ${
-                              bar.active ? 'font-bold text-[#1B3B2B]' : 'text-[#5C6F63]'
+                              isSelected || (selectedActivityMonth === 'all' && bar.isCurrent)
+                                ? 'font-bold text-[#1B3B2B]'
+                                : 'text-[#5C6F63]'
                             }`}
                           >
-                            {bar.label}
+                            {locale === 'en' ? bar.labelEn : bar.labelId}
                           </span>
-                        </div>
+                        </button>
                       );
                     })}
                   </div>
+
+                  {/* Filtered Monthly Activity List */}
+                  {selectedMonthBucket && (
+                    <div className="space-y-1.5 border-t border-[#EEF2EB] pt-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[11px] font-bold text-[#1B3B2B]">
+                          {tr(
+                            `Riwayat bulan ${selectedMonthBucket.labelId} ${selectedMonthBucket.year}`,
+                            `Hikes in ${selectedMonthBucket.labelEn} ${selectedMonthBucket.year}`
+                          )}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedActivityMonth('all')}
+                          className="text-[10px] font-semibold text-[#5C6F63] hover:text-[#1B3B2B] hover:underline"
+                        >
+                          {tr('Tampilkan 6 bulan', 'Show all 6 months')}
+                        </button>
+                      </div>
+                      {filteredActivitySessions.length === 0 ? (
+                        <p className="rounded-xl bg-[#F8F9F5] px-3 py-2 text-[11px] text-[#5C6F63]">
+                          {tr(
+                            `Belum ada pendakian tercatat pada ${selectedMonthBucket.labelId} ${selectedMonthBucket.year}.`,
+                            `No hikes recorded in ${selectedMonthBucket.labelEn} ${selectedMonthBucket.year}.`
+                          )}
+                        </p>
+                      ) : (
+                        <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                          {filteredActivitySessions.slice(0, 5).map((item) => {
+                            const stage = getStageLabel(item.expedition_stage, item.final_status);
+                            return (
+                              <button
+                                key={item.id}
+                                type="button"
+                                onClick={() => {
+                                  setActiveTab('riwayat');
+                                  setSelectedHistoryId(item.id);
+                                }}
+                                className="flex w-full items-center justify-between gap-2 rounded-xl border border-[#DCE3D6] bg-[#F8F9F5] px-2.5 py-2 text-left transition hover:border-[#1B3B2B]/50 hover:bg-white"
+                              >
+                                <div className="min-w-0">
+                                  <p className="truncate text-xs font-bold text-[#1B3B2B]">
+                                    {item.mountain_name}
+                                  </p>
+                                  <p className="truncate text-[10px] text-[#5C6F63]">
+                                    {item.entry_post ?? `Pos ${item.trail_name}`} ·{' '}
+                                    {formatDateTimeId(item.created_at)}
+                                  </p>
+                                </div>
+                                <span
+                                  className={`shrink-0 rounded-md px-2 py-0.5 text-[9px] font-bold ${stage.tone}`}
+                                >
+                                  {item.final_status}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </section>
 
                 {/* Right Column: Badge & Ready to Hike CTA */}
@@ -1884,25 +2184,51 @@ export function HikerWorkspace({
                       </span>
                     </div>
 
-                    {/* Check-in Photos (Multi-photo support) */}
-                    {getSessionCheckinPhotos(selectedHistorySession).length > 0 && (
-                      <div className="overflow-hidden rounded-xl border border-[#DCE3D6] bg-[#F8F9F5]">
-                        <p className="border-b border-[#DCE3D6] px-3 py-1.5 text-[11px] font-bold text-[#1B3B2B]">
-                          Foto Sebelum Mendaki ({getSessionCheckinPhotos(selectedHistorySession).length})
-                        </p>
-                        <div className="grid grid-cols-2 gap-1.5 p-2">
-                          {getSessionCheckinPhotos(selectedHistorySession).map((url, idx) => (
-                            <img
-                              key={`${idx}-${url.slice(0, 20)}`}
-                              src={url}
-                              alt={`Foto sebelum mendaki ${idx + 1}`}
-                              referrerPolicy="no-referrer"
-                              className="h-32 w-full rounded-lg bg-[#1B3B2B]/5 object-cover"
-                            />
-                          ))}
+                    {/* Check-in Photos (Multi-photo support + Zoom) */}
+                    {getSessionCheckinPhotos(selectedHistorySession).length > 0 && (() => {
+                      const checkinPhotos = getSessionCheckinPhotos(selectedHistorySession);
+                      return (
+                        <div className="overflow-hidden rounded-xl border border-[#DCE3D6] bg-[#F8F9F5]">
+                          <div className="flex items-center justify-between border-b border-[#DCE3D6] px-3 py-1.5">
+                            <p className="text-[11px] font-bold text-[#1B3B2B]">
+                              {tr('Foto Sebelum Mendaki', 'Pre-Hike Photos')} ({checkinPhotos.length})
+                            </p>
+                            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#5C6F63]">
+                              <ZoomIn className="h-3 w-3" aria-hidden="true" />
+                              <span>{tr('Ketuk untuk Zoom', 'Tap to Zoom')}</span>
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5 p-2">
+                            {checkinPhotos.map((url, idx) => (
+                              <button
+                                key={`${idx}-${url.slice(0, 20)}`}
+                                type="button"
+                                onClick={() =>
+                                  setZoomGallery({
+                                    images: checkinPhotos,
+                                    initialIndex: idx,
+                                    title: tr('Foto Sebelum Mendaki', 'Pre-Hike Gear Photos'),
+                                    subtitle: `${selectedHistorySession.mountain_name} · ${selectedHistorySession.entry_post ?? `Pos ${selectedHistorySession.trail_name}`}`,
+                                  })
+                                }
+                                className="group relative overflow-hidden rounded-lg bg-[#1B3B2B]/5 text-left"
+                              >
+                                <img
+                                  src={url}
+                                  alt={`Foto sebelum mendaki ${idx + 1}`}
+                                  referrerPolicy="no-referrer"
+                                  className="h-32 w-full object-cover transition group-hover:scale-105"
+                                />
+                                <span className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-md bg-[#0F2419]/80 px-1.5 py-0.5 text-[9px] font-bold text-[#F8F9F5]">
+                                  <ZoomIn className="h-2.5 w-2.5" aria-hidden="true" />
+                                  <span>Zoom</span>
+                                </span>
+                              </button>
+                            ))}
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
 
                     {/* Expected Waste List + Synced Category Pills (No kg weight) */}
                     <div className="space-y-1.5">
@@ -2006,13 +2332,35 @@ export function HikerWorkspace({
                                   (url, idx) => (
                                     <div
                                       key={`${idx}-${url.slice(0, 20)}`}
-                                      className="relative aspect-square overflow-hidden rounded-xl border border-[#DCE3D6] bg-white"
+                                      className="group relative aspect-square overflow-hidden rounded-xl border border-[#DCE3D6] bg-white"
                                     >
-                                      <img
-                                        src={url}
-                                        alt={`Foto turun ${idx + 1}`}
-                                        className="h-full w-full object-cover"
-                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setZoomGallery({
+                                            images:
+                                              stagedDescentBySession[selectedHistorySession.id] ??
+                                              [],
+                                            initialIndex: idx,
+                                            title: tr(
+                                              'Pratinjau Foto Sampah Turun',
+                                              'Staged Descent Photos'
+                                            ),
+                                            subtitle: selectedHistorySession.mountain_name,
+                                          })
+                                        }
+                                        className="block h-full w-full"
+                                      >
+                                        <img
+                                          src={url}
+                                          alt={`Foto turun ${idx + 1}`}
+                                          className="h-full w-full object-cover transition group-hover:scale-105"
+                                        />
+                                        <span className="absolute bottom-1 left-1 inline-flex items-center gap-0.5 rounded bg-[#0F2419]/80 px-1 py-0.5 text-[8px] font-bold text-[#F8F9F5]">
+                                          <ZoomIn className="h-2.5 w-2.5" aria-hidden="true" />
+                                          <span>Zoom</span>
+                                        </span>
+                                      </button>
                                       <button
                                         type="button"
                                         aria-label={`Hapus foto turun ${idx + 1}`}
@@ -2024,7 +2372,7 @@ export function HikerWorkspace({
                                             ).filter((_, i) => i !== idx),
                                           }))
                                         }
-                                        className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-[#0F2419]/85 text-white"
+                                        className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-[#0F2419]/85 text-white hover:bg-[#B34232]"
                                       >
                                         <X className="h-3 w-3" aria-hidden="true" />
                                       </button>
@@ -2087,6 +2435,13 @@ export function HikerWorkspace({
                             </div>
                           )}
 
+                          {offlineDescentNotice && (
+                            <div className="flex items-start gap-2 rounded-xl border border-[#D9B88F] bg-[#FFF8EB] px-3 py-2.5 text-[11px] text-[#6E451E]">
+                              <WifiOff className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#8C5A2B]" aria-hidden="true" />
+                              <p className="leading-relaxed">{offlineDescentNotice}</p>
+                            </div>
+                          )}
+
                           {descentError && (
                             <div className="space-y-2 rounded-xl border border-[#B34232]/25 bg-[#FDF1EF] px-3 py-2.5 text-[11px] font-medium text-[#B34232]">
                               <p>{descentError}</p>
@@ -2111,50 +2466,220 @@ export function HikerWorkspace({
                         </div>
                       )}
 
-                    {/* Descent Photo + Concise Discrepancy Highlights + Descent QR */}
+                    {/* Descent Photo + Transparent Scoring Breakdown + Descent QR */}
                     {selectedHistorySession.descent_analysis && (() => {
                       const summary = buildDiscrepancyHighlights({
                         recommendedStatus: selectedHistorySession.descent_analysis.recommended_status,
                         comparisonRows: selectedHistorySession.descent_analysis.comparison_rows,
                         extraItems: selectedHistorySession.descent_analysis.extra_items_found,
                       });
+                      const shortfallReport = buildDetailedShortfallReport(selectedHistorySession);
                       const descentPhotos = getSessionDescentPhotos(selectedHistorySession);
+                      const scoreAudit = selectedHistorySession.score_audit;
                       return (
-                        <div className="space-y-2.5 border-t border-[#EEF2EB] pt-3">
+                        <div className="space-y-3 border-t border-[#EEF2EB] pt-3">
+                          {selectedHistorySession.offline_pending_vision && (
+                            <div className="flex items-start gap-2 rounded-xl border border-[#D9B88F] bg-[#FFF8EB] px-3 py-2 text-[11px] text-[#6E451E]">
+                              <WifiOff className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#8C5A2B]" aria-hidden="true" />
+                              <p>
+                                {tr(
+                                  'Tercatat saat offline — foto tersimpan di perangkat dan akan tersinkronisasi otomatis saat koneksi kembali. Petugas Pos tetap bisa memindai QR Turun di bawah.',
+                                  'Recorded offline — photos are saved on device and will sync automatically once online. The Basecamp Officer can scan your Descent QR below right away.'
+                                )}
+                              </p>
+                            </div>
+                          )}
+
                           {descentPhotos.length > 0 && (
                             <div className="overflow-hidden rounded-xl border border-[#DCE3D6]">
-                              <p className="border-b border-[#DCE3D6] bg-[#F8F9F5] px-3 py-1.5 text-[11px] font-bold text-[#1B3B2B]">
-                                Foto Sampah Turun ({descentPhotos.length})
-                              </p>
+                              <div className="flex items-center justify-between border-b border-[#DCE3D6] bg-[#F8F9F5] px-3 py-1.5">
+                                <p className="text-[11px] font-bold text-[#1B3B2B]">
+                                  {tr('Foto Sampah Turun', 'Descent Waste Photos')} ({descentPhotos.length})
+                                </p>
+                                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#5C6F63]">
+                                  <ZoomIn className="h-3 w-3" aria-hidden="true" />
+                                  <span>{tr('Ketuk untuk Zoom', 'Tap to Zoom')}</span>
+                                </span>
+                              </div>
                               <div className="grid grid-cols-2 gap-1.5 p-2">
                                 {descentPhotos.map((url, idx) => (
-                                  <img
+                                  <button
                                     key={`${idx}-${url.slice(0, 20)}`}
-                                    src={url}
-                                    alt={`Foto sampah turun ${idx + 1}`}
-                                    referrerPolicy="no-referrer"
-                                    className="h-32 w-full rounded-lg bg-[#1B3B2B]/5 object-cover"
-                                  />
+                                    type="button"
+                                    onClick={() =>
+                                      setZoomGallery({
+                                        images: descentPhotos,
+                                        initialIndex: idx,
+                                        title: tr('Foto Sampah Turun', 'Descent Waste Photos'),
+                                        subtitle: `${selectedHistorySession.mountain_name} · ${selectedHistorySession.exit_post ?? selectedHistorySession.entry_post ?? ''}`,
+                                      })
+                                    }
+                                    className="group relative overflow-hidden rounded-lg bg-[#1B3B2B]/5 text-left"
+                                  >
+                                    <img
+                                      src={url}
+                                      alt={`Foto sampah turun ${idx + 1}`}
+                                      referrerPolicy="no-referrer"
+                                      className="h-32 w-full object-cover transition group-hover:scale-105"
+                                    />
+                                    <span className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-md bg-[#0F2419]/80 px-1.5 py-0.5 text-[9px] font-bold text-[#F8F9F5]">
+                                      <ZoomIn className="h-2.5 w-2.5" aria-hidden="true" />
+                                      <span>Zoom</span>
+                                    </span>
+                                  </button>
                                 ))}
                               </div>
                             </div>
                           )}
 
-                          <div
-                            className={`rounded-xl border p-3 text-xs ${
-                              summary.hasShortfall
-                                ? 'border-[#B34232]/25 bg-[#FDF1EF] text-[#B34232]'
-                                : 'border-[#C8E3A6] bg-[#E8F0E4]/75 text-[#1B3B2B]'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-bold">
-                                Status: {selectedHistorySession.final_status}
-                              </span>
-                              <span className="font-mono text-[11px] font-bold">
-                                {summary.headline}
+                          {/* Transparent Comparison & Scoring Breakdown Card */}
+                          <div className="rounded-2xl border border-[#DCE3D6] bg-[#F8F9F5] p-3.5 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5">
+                                <ShieldCheck className="h-4 w-4 text-[#1B3B2B]" aria-hidden="true" />
+                                <p className="text-xs font-bold text-[#1B3B2B]">
+                                  {tr('Rincian Penilaian & Transparansi', 'Scoring & Transparency Breakdown')}
+                                </p>
+                              </div>
+                              <span
+                                className={`rounded-lg px-2 py-0.5 font-mono text-[10px] font-bold ${
+                                  selectedHistorySession.final_status === 'Review'
+                                    ? 'bg-[#FDF1EF] text-[#B34232]'
+                                    : selectedHistorySession.final_status === 'Plus-One'
+                                    ? 'bg-[#F8F2EC] text-[#8C623D]'
+                                    : 'bg-[#C8E3A6] text-[#1B3B2B]'
+                                }`}
+                              >
+                                {selectedHistorySession.final_status} · {summary.headline}
                               </span>
                             </div>
+
+                            {/* Naik vs Turun Comparison Table */}
+                            <div className="overflow-hidden rounded-xl border border-[#DCE3D6] bg-white">
+                              <div className="grid grid-cols-12 border-b border-[#EEF2EB] bg-[#F8F9F5] px-3 py-1.5 text-[10px] font-bold text-[#5C6F63]">
+                                <span className="col-span-5">{tr('Kategori', 'Category')}</span>
+                                <span className="col-span-2 text-center">{tr('Naik', 'Up')}</span>
+                                <span className="col-span-2 text-center">{tr('Turun', 'Down')}</span>
+                                <span className="col-span-3 text-right">{tr('Selisih', 'Diff')}</span>
+                              </div>
+                              <div className="divide-y divide-[#EEF2EB]">
+                                {selectedHistorySession.descent_analysis.comparison_rows.map((row) => (
+                                  <div
+                                    key={row.category}
+                                    className="grid grid-cols-12 items-center px-3 py-2 text-[11px]"
+                                  >
+                                    <span className="col-span-5 font-semibold text-[#1B3B2B]">
+                                      {WASTE_CATEGORY_META[row.category].shortLabel}
+                                    </span>
+                                    <span className="col-span-2 text-center font-mono tabular-nums text-[#5C6F63]">
+                                      {row.expected_qty}
+                                    </span>
+                                    <span className="col-span-2 text-center font-mono font-bold tabular-nums text-[#1B3B2B]">
+                                      {row.descent_detected_qty}
+                                    </span>
+                                    <span
+                                      className={`col-span-3 text-right font-mono font-bold tabular-nums ${
+                                        row.difference < 0
+                                          ? 'text-[#B34232]'
+                                          : row.difference > 0
+                                          ? 'text-[#8C623D]'
+                                          : 'text-[#1B3B2B]'
+                                      }`}
+                                    >
+                                      {row.difference < 0
+                                        ? `${row.difference} (${tr('kurang', 'short')})`
+                                        : row.difference > 0
+                                        ? `+${row.difference}`
+                                        : '0 (✓)'}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+
+                            {/* Automatic Missing Items Highlight */}
+                            {shortfallReport.hasShortfall && (
+                              <div className="rounded-xl border border-[#B34232]/25 bg-[#FDF1EF] p-3 space-y-1.5 text-[11px] text-[#7D2C20]">
+                                <p className="font-bold text-[#B34232]">
+                                  {tr(
+                                    `Item Belum Lengkap (${shortfallReport.totalShortfall} item kurang)`,
+                                    `Missing Items (${shortfallReport.totalShortfall} short)`
+                                  )}
+                                </p>
+                                {shortfallReport.missingCategories.map((entry) => (
+                                  <p key={entry.category} className="leading-snug">
+                                    • <strong>{entry.categoryLabel}</strong>: {tr('kurang', 'short')}{' '}
+                                    {entry.shortfallQty} ({tr('naik', 'up')} {entry.expectedQty},{' '}
+                                    {tr('turun', 'down')} {entry.descentQty})
+                                    {entry.affectedItemLabels.length > 0
+                                      ? ` — ${entry.affectedItemLabels.join(', ')}`
+                                      : ''}
+                                  </p>
+                                ))}
+                              </div>
+                            )}
+
+                            {/* Explicit Score Formula & Audit Log */}
+                            {scoreAudit ? (
+                              <div className="rounded-xl border border-[#C8E3A6] bg-white p-3 space-y-2 text-[11px]">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-bold text-[#1B3B2B]">
+                                    {tr('Dampak Skor Kepercayaan', 'Trust Score Impact')}
+                                  </span>
+                                  <span className="font-mono font-extrabold text-[#1B3B2B] tabular-nums">
+                                    {scoreAudit.score_before.toFixed(1)}{' '}
+                                    <span
+                                      className={
+                                        scoreAudit.delta < 0
+                                          ? 'text-[#B34232]'
+                                          : 'text-[#2D6A4F]'
+                                      }
+                                    >
+                                      ({scoreAudit.delta >= 0 ? '+' : ''}
+                                      {scoreAudit.delta.toFixed(2).replace(/0$/, '')})
+                                    </span>{' '}
+                                    → {scoreAudit.score_after.toFixed(1)} / 5.0
+                                  </span>
+                                </div>
+                                <p className="text-[#5C6F63]">
+                                  {tr('Alasan', 'Basis')}:{' '}
+                                  <strong className="text-[#1B3B2B]">
+                                    {locale === 'en' ? scoreAudit.reason_en : scoreAudit.reason_id}
+                                  </strong>
+                                </p>
+                                <div className="flex flex-wrap gap-x-3 gap-y-1 border-t border-[#EEF2EB] pt-1.5 text-[10px] text-[#5C6F63]">
+                                  <span>
+                                    {tr('Petugas', 'Officer')}: <strong>{scoreAudit.verified_by}</strong>
+                                  </span>
+                                  <span>
+                                    {tr('Pos', 'Post')}: <strong>{scoreAudit.verified_post}</strong>
+                                  </span>
+                                  <span>
+                                    {tr('Waktu', 'Time')}: <strong>{formatDateTimeId(scoreAudit.verified_at)}</strong>
+                                  </span>
+                                </div>
+                                {selectedHistorySession.ranger_note && (
+                                  <p className="rounded-lg bg-[#F8F9F5] px-2.5 py-1.5 text-[11px] text-[#1B3B2B]">
+                                    <span className="font-bold">{tr('Catatan Petugas', 'Officer Note')}:</span>{' '}
+                                    {selectedHistorySession.ranger_note}
+                                  </p>
+                                )}
+                              </div>
+                            ) : (
+                              <p className="rounded-xl border border-[#DCE3D6] bg-white px-3 py-2 text-[11px] text-[#5C6F63]">
+                                {tr(
+                                  'Skor akhir & catatan audit akan dikunci setelah Petugas Basecamp memindai QR Code Turun kamu.',
+                                  'Final score impact and audit log will lock after the Basecamp Officer scans your Descent QR Code.'
+                                )}
+                              </p>
+                            )}
+
+                            <p className="text-[10px] leading-relaxed text-[#5C6F63]">
+                              {tr(
+                                'Aturan terbuka: Match (+0.05), Plus-One (+0.15), Selisih/Review (-0.5). Tidak ada denda tunai bebas di aplikasi — semua selisih tercatat transparan untuk evaluasi pos resmi.',
+                                'Open scoring rules: Match (+0.05), Plus-One (+0.15), Shortfall/Review (-0.5). No informal cash fines in app — all discrepancies are logged transparently for official post review.'
+                              )}
+                            </p>
                           </div>
 
                           {selectedHistorySession.descent_qr_payload && (
@@ -2247,25 +2772,36 @@ export function HikerWorkspace({
             </div>
           )}
 
-          {/* ================= TAB 3: KOMUNITAS PENDAKI ================= */}
-          {activeTab === 'komunitas' && (
-            <CommunityWorkspaceTab
-              authSession={authSession}
-              posts={communityPosts}
-              stewardsLeaderboard={stewardsLeaderboard}
-              onCreatePost={onCreateCommunityPost}
-              onToggleSupport={onToggleCommunitySupport}
-            />
-          )}
-
           {/* ================= TAB 3: PENGATURAN ================= */}
           {activeTab === 'pengaturan' && (
             <div className="space-y-4">
-              <div>
-                <h1 className="text-lg font-bold text-[#1B3B2B]">Pengaturan Akun</h1>
-                <p className="text-xs text-[#5C6F63]">
-                  Ubah nama akun, lengkapi data diri pendaki, dan kelola data riwayat
-                </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h1 className="text-lg font-bold text-[#1B3B2B]">
+                    {tr('Pengaturan Akun', 'Account Settings')}
+                  </h1>
+                  <p className="text-xs text-[#5C6F63]">
+                    {tr(
+                      'Ubah nama akun, bahasa tampilan, data diri pendaki, dan kelola riwayat',
+                      'Update your profile details, display language, and offline storage'
+                    )}
+                  </p>
+                </div>
+                <LanguageSwitchButton />
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-2xl border border-[#DCE3D6] bg-white p-3.5">
+                <div>
+                  <p className="text-xs font-bold text-[#1B3B2B]">
+                    {tr('Bahasa Aplikasi', 'App Language')}
+                  </p>
+                  <p className="text-[11px] text-[#5C6F63]">
+                    {locale === 'id'
+                      ? 'Bahasa Indonesia aktif — ganti ke Bahasa Inggris kapan saja.'
+                      : 'English is active — switch to Bahasa Indonesia anytime.'}
+                  </p>
+                </div>
+                <LanguageSwitchButton />
               </div>
 
               <form
@@ -2573,18 +3109,17 @@ export function HikerWorkspace({
           )}
         </div>
 
-        {/* Fixed 5-Tab Bottom Navigation Bar on Mobile (hidden on Tablet/Desktop where top nav is active) */}
+        {/* Fixed 4-Tab Bottom Navigation Bar on Mobile (Community temporarily hidden) */}
         <nav
-          aria-label="Navigasi Utama Pendaki"
-          className="grid grid-cols-5 border-t border-[#E3E7DE] bg-white/95 px-1.5 py-2 pb-safe md:hidden"
+          aria-label={tr('Navigasi Utama Pendaki', 'Hiker Main Navigation')}
+          className="grid grid-cols-4 border-t border-[#E3E7DE] bg-white/95 px-1.5 py-2 pb-safe md:hidden"
         >
           {(
             [
-              ['dashboard', 'Dashboard', LayoutGrid],
-              ['riwayat', 'Riwayat', History],
-              ['komunitas', 'Komunitas', Users],
-              ['pengaturan', 'Pengaturan', Settings],
-              ['profil', 'Profil', User],
+              ['dashboard', tr('Dashboard', 'Dashboard'), LayoutGrid],
+              ['riwayat', tr('Riwayat', 'History'), History],
+              ['pengaturan', tr('Pengaturan', 'Settings'), Settings],
+              ['profil', tr('Profil', 'Profile'), User],
             ] as const
           ).map(([tabKey, label, Icon]) => {
             const isSelected = activeTab === tabKey;

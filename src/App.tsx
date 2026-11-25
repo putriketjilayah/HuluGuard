@@ -3,12 +3,14 @@ import { HikerWorkspace } from './components/HikerWorkspace';
 import { OfficerWorkspace } from './components/OfficerWorkspace';
 import { PrototypeLoginScreen } from './components/PrototypeLoginScreen';
 import {
+  buildSessionFromFirebaseUser,
   initializeFirebaseConnectionCheck,
   loadStewardsLeaderboardFromFirestore,
   signOutFromFirebase,
   subscribeToCommunityPostsFromFirestore,
   subscribeToFirebaseAuthChanges,
   subscribeToHikesFromFirestore,
+  subscribeToUserProfileFromFirestore,
   syncCommunityPostToFirestore,
   syncHikeToFirestore,
   syncUserProfileToFirestore,
@@ -41,6 +43,7 @@ import type {
   PrototypeAuthSession,
   PrototypeNotification,
   StewardLeaderboardEntry,
+  VerificationStatus,
 } from './types/prototype';
 import {
   SAMPLE_COMMUNITY_POSTS,
@@ -96,6 +99,7 @@ function mergeSessionLists(
           : loser.descent_photo_urls,
       checkin_verified_at: winner.checkin_verified_at ?? loser.checkin_verified_at ?? null,
       cleared_at: winner.cleared_at ?? loser.cleared_at ?? null,
+      score_audit: winner.score_audit ?? loser.score_audit,
     });
   }
   return Array.from(byId.values()).sort((a, b) => {
@@ -150,10 +154,29 @@ export default function App() {
   }, [communityPosts]);
 
   // Initialize Firestore connection check & Firebase Auth state observer
+  // Auto-hydrates session from Firestore on fresh devices/tabs when Firebase Auth is active
   useEffect(() => {
     void initializeFirebaseConnectionCheck();
     const unsubAuth = subscribeToFirebaseAuthChanges((fbUser) => {
       setFirebaseUid(fbUser?.uid ?? null);
+      if (fbUser) {
+        setAuthSession((current) => {
+          if (current && (current.firebase_uid === fbUser.uid || current.user_id === fbUser.uid)) {
+            return current;
+          }
+          // Restore session asynchronously from Firestore when local storage is empty or mismatched
+          void buildSessionFromFirebaseUser(
+            fbUser,
+            current?.role ?? 'PENDAKI',
+            current?.display_name,
+            Boolean(current?.is_demo),
+            true
+          ).then((restored) => {
+            setAuthSession((prev) => prev ?? restored);
+          });
+          return current;
+        });
+      }
     });
     return () => unsubAuth();
   }, []);
@@ -213,12 +236,24 @@ export default function App() {
     };
   }, [authSession?.user_id, hydrateData]);
 
-  // Firestore Real-Time Subscriptions for Hikes, Community Posts, and Stewards Leaderboard
+  // Firestore Real-Time Subscriptions for Profile, Hikes, Community Posts, and Leaderboard
   useEffect(() => {
     if (!authSession || !firebaseUid) return;
 
+    const unsubProfile = subscribeToUserProfileFromFirestore(firebaseUid, (updates) => {
+      setAuthSession((prev) => {
+        if (!prev) return prev;
+        const merged: PrototypeAuthSession = {
+          ...prev,
+          ...updates,
+          role: prev.role,
+        };
+        void savePersistedPrototypeAuth(merged);
+        return merged;
+      });
+    });
+
     const unsubHikes = subscribeToHikesFromFirestore(authSession.role, (cloudHikes) => {
-      if (cloudHikes.length === 0) return;
       setLiveSessions((prev) => {
         const merged = mergeSessionLists(cloudHikes, prev).filter((s) => !s.is_sample);
         liveSessionsRef.current = merged;
@@ -239,6 +274,7 @@ export default function App() {
     });
 
     return () => {
+      if (unsubProfile) unsubProfile();
       if (unsubHikes) unsubHikes();
       if (unsubCommunity) unsubCommunity();
     };
@@ -312,6 +348,8 @@ export default function App() {
 
   const handleLogout = useCallback(() => {
     setAuthSession(null);
+    liveSessionsRef.current = [];
+    setLiveSessions([]);
     void savePersistedPrototypeAuth(null);
     void signOutFromFirebase();
     if (typeof window !== 'undefined') {
@@ -356,8 +394,18 @@ export default function App() {
   );
 
   const handleOfficerTrustScoreUpdate = useCallback(
-    async (ownerUid: string | undefined, finalStatus: 'Match' | 'Review' | 'Plus-One') => {
-      await updateHikerTrustScoreInFirestore({ ownerUid, finalStatus });
+    async (
+      ownerUid: string | undefined,
+      finalStatus: VerificationStatus,
+      previousFinalStatus?: VerificationStatus,
+      wasAlreadyCleared?: boolean
+    ) => {
+      await updateHikerTrustScoreInFirestore({
+        ownerUid,
+        finalStatus,
+        previousFinalStatus,
+        wasAlreadyCleared,
+      });
       const entries = await loadStewardsLeaderboardFromFirestore();
       setStewardsLeaderboard(entries);
     },

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { Check, Copy, Download, MapPin } from 'lucide-react';
+import { useAppLocale } from '../i18n/appLocale';
 import { HULUGUARD_LOGO_SRC } from './HuluGuardLogo';
 
 interface PrototypeQrCardProps {
@@ -30,6 +31,7 @@ export function PrototypeQrCard({
   entryPost,
   exitPost,
 }: PrototypeQrCardProps) {
+  const { tr } = useAppLocale();
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [copiedPayload, setCopiedPayload] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
@@ -41,7 +43,7 @@ export function PrototypeQrCard({
     void QRCode.toDataURL(payloadJson, {
       errorCorrectionLevel: 'M',
       margin: 3,
-      width: 256,
+      width: 280,
       color: {
         dark: '#0F2419',
         light: '#FFFFFF',
@@ -90,16 +92,16 @@ export function PrototypeQrCard({
   return (
     <div className="rounded-2xl border border-[#DCE3D6] bg-[#F8F9F5] p-3.5 sm:p-4">
       <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#E3E7DE] pb-2.5">
-        <div className="flex items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
           <img
             src={HULUGUARD_LOGO_SRC}
             alt="HuluGuard"
             referrerPolicy="no-referrer"
-            className="h-11 w-11 shrink-0 object-contain"
+            className="h-10 w-10 shrink-0 object-contain sm:h-11 sm:w-11"
           />
-          <div>
-            <p className="text-xs font-bold text-[#1B3B2B]">{title}</p>
-            <p className="text-[11px] text-[#5C6F63]">{subtitle}</p>
+          <div className="min-w-0">
+            <p className="text-xs font-bold text-[#1B3B2B] break-words">{title}</p>
+            <p className="text-[11px] text-[#5C6F63] break-words">{subtitle}</p>
           </div>
         </div>
         {badgeText && (
@@ -115,12 +117,14 @@ export function PrototypeQrCard({
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5 rounded-xl border border-[#DCE3D6] bg-white px-3 py-2 text-[11px] text-[#1B3B2B]">
           <MapPin className="h-3.5 w-3.5 shrink-0 text-[#5C6F63]" aria-hidden="true" />
           <span className="font-semibold">
-            {entryPost ? `Masuk: ${entryPost}` : 'Pos Masuk'}
+            {entryPost ? `${tr('Masuk', 'Entry')}: ${entryPost}` : tr('Pos Masuk', 'Entry Post')}
           </span>
           {exitPost && (
             <>
               <span aria-hidden="true">→</span>
-              <span className="font-semibold text-[#8C623D]">Turun: {exitPost}</span>
+              <span className="font-semibold text-[#8C623D]">
+                {tr('Turun', 'Exit')}: {exitPost}
+              </span>
             </>
           )}
         </div>
@@ -131,12 +135,12 @@ export function PrototypeQrCard({
           {qrDataUrl ? (
             <img
               src={qrDataUrl}
-              alt={`${title} untuk ${hikerId}`}
+              alt={`${title} · ${hikerId}`}
               className="h-44 w-44 object-contain"
             />
           ) : (
             <div className="flex h-44 w-44 items-center justify-center text-xs text-[#5C6F63]">
-              Membuat QR...
+              {tr('Membuat QR...', 'Generating QR...')}
             </div>
           )}
         </div>
@@ -145,9 +149,9 @@ export function PrototypeQrCard({
         <div className="flex w-full items-center justify-between gap-2 rounded-xl border border-[#1B3B2B]/20 bg-white px-3 py-2">
           <div className="min-w-0">
             <span className="block text-[10px] font-medium text-[#5C6F63]">
-              Kode Unik Verifikasi Manual
+              {tr('Kode Unik Verifikasi Manual', 'Manual Verification Code')}
             </span>
-            <span className="font-mono text-sm font-extrabold tracking-wide text-[#1B3B2B]">
+            <span className="font-mono text-sm font-extrabold tracking-wide text-[#1B3B2B] break-all">
               {primaryCode}
             </span>
           </div>
@@ -159,12 +163,12 @@ export function PrototypeQrCard({
             {copiedCode ? (
               <>
                 <Check className="h-3 w-3" aria-hidden="true" />
-                <span>Disalin</span>
+                <span>{tr('Disalin', 'Copied')}</span>
               </>
             ) : (
               <>
                 <Copy className="h-3 w-3" aria-hidden="true" />
-                <span>Salin Kode</span>
+                <span>{tr('Salin Kode', 'Copy Code')}</span>
               </>
             )}
           </button>
@@ -173,11 +177,15 @@ export function PrototypeQrCard({
         <div className="w-full space-y-2 text-xs">
           <div className="grid grid-cols-2 gap-2">
             <div className="rounded-xl border border-[#DCE3D6] bg-white px-2.5 py-1.5">
-              <span className="block text-[10px] text-[#5C6F63]">ID Pendaki</span>
+              <span className="block text-[10px] text-[#5C6F63]">
+                {tr('ID Pendaki', 'Hiker ID')}
+              </span>
               <span className="font-mono text-xs font-bold text-[#1B3B2B]">{hikerId}</span>
             </div>
             <div className="rounded-xl border border-[#DCE3D6] bg-white px-2.5 py-1.5">
-              <span className="block text-[10px] text-[#5C6F63]">Digest QR</span>
+              <span className="block text-[10px] text-[#5C6F63]">
+                {tr('Kode Cek', 'Check Code')}
+              </span>
               <span className="font-mono text-xs font-bold text-[#1B3B2B]">{digest}</span>
             </div>
           </div>
@@ -190,7 +198,7 @@ export function PrototypeQrCard({
                 className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#1B3B2B] px-3 py-1.5 text-xs font-bold text-[#F8F9F5] hover:bg-[#142D20]"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Simpan QR</span>
+                <span>{tr('Simpan QR', 'Save QR')}</span>
               </a>
             )}
             <button
@@ -201,12 +209,12 @@ export function PrototypeQrCard({
               {copiedPayload ? (
                 <>
                   <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Tersalin</span>
+                  <span>{tr('Tersalin', 'Copied')}</span>
                 </>
               ) : (
                 <>
                   <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Salin Data QR</span>
+                  <span>{tr('Salin Data QR', 'Copy QR Data')}</span>
                 </>
               )}
             </button>

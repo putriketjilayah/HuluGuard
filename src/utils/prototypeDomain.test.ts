@@ -2,13 +2,20 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   aggregateManagerDashboardStats,
+  buildActivityMonthBuckets,
+  buildDetailedShortfallReport,
   buildDiscrepancyHighlights,
+  buildOfflineDescentAnalysis,
   computeHikerTrustScore,
+  computeSessionScoreAudit,
+  filterSessionsByActivityMonth,
+  findSessionExactOrFallback,
   getTrustScoreBand,
   mapDecisionToFinalStatus,
   normalizeCategoryId,
   recomputeComparisonRows,
   SAMPLE_PROTOTYPE_SESSIONS,
+  searchSessionsAutocomplete,
 } from './prototypeDomain.ts';
 import type { ExpectedWasteEntry } from '../types/prototype.ts';
 import { MOUNTAIN_REGISTRY } from '../constants/mountains.ts';
@@ -16,6 +23,7 @@ import { MOUNTAIN_REGISTRY } from '../constants/mountains.ts';
 import {
   buildCheckinQrPayload,
   buildDescentQrPayload,
+  computePrototypeQrDigest,
   generateHikerUniqueId,
   generateUniqueTripCode,
   parseHikerQrOrLookupInput,
@@ -333,4 +341,179 @@ test('SAMPLE_PROTOTYPE_SESSIONS include cross-trail entry_post and exit_post con
   assert.equal(rinjani.entry_post, 'Pos Sembalun');
   assert.equal(rinjani.exit_post, 'Pos Torean');
 });
+
+test('buildDetailedShortfallReport & computeSessionScoreAudit produce transparent anti-pungli audit breakdowns', () => {
+  const base = SAMPLE_PROTOTYPE_SESSIONS[0];
+  const expected: ExpectedWasteEntry[] = [
+    {
+      id: 'w1',
+      category: 'plastic_bottle',
+      item_label: 'Botol Air 600ml',
+      quantity: 3,
+      confidence: 0.95,
+      visual_notes: '',
+    },
+    {
+      id: 'w2',
+      category: 'food_wrapper',
+      item_label: 'Bungkus Mie Instan',
+      quantity: 2,
+      confidence: 0.92,
+      visual_notes: '',
+    },
+  ];
+  const rows = [
+    {
+      category: 'plastic_bottle' as const,
+      expected_qty: 3,
+      descent_detected_qty: 1,
+      difference: -2,
+      confidence: 0.9,
+      condition_notes: '',
+    },
+    {
+      category: 'food_wrapper' as const,
+      expected_qty: 2,
+      descent_detected_qty: 2,
+      difference: 0,
+      confidence: 0.9,
+      condition_notes: '',
+    },
+  ];
+  const targetSession = {
+    ...base,
+    id: 'audit-live-1',
+    is_sample: false,
+    expected_waste_list: expected,
+    descent_analysis: {
+      engine: 'Analisis Foto Otomatis',
+      analyzed_at: new Date().toISOString(),
+      recommended_status: 'Review' as const,
+      comparison_rows: rows,
+      extra_items_found: [],
+      ai_explanation: '',
+      lighting_or_damage_flags: [],
+    },
+  };
+
+  const report = buildDetailedShortfallReport(targetSession);
+  assert.equal(report.hasShortfall, true);
+  assert.equal(report.totalShortfall, 2);
+  assert.equal(report.missingCategories.length, 1);
+  assert.equal(report.missingCategories[0].category, 'plastic_bottle');
+  assert.ok(report.missingCategories[0].affectedItemLabels[0].includes('Botol Air 600ml'));
+
+  const audit = computeSessionScoreAudit({
+    allHikerSessions: [targetSession],
+    targetSession,
+    decision: 'Catat Kekurangan / Tindak Lanjut',
+    verifierName: 'Petugas Basecamp Cibodas',
+    verifierPost: 'Pos Cibodas',
+    verifiedAt: new Date().toISOString(),
+    isDemo: false,
+  });
+  assert.equal(audit.delta, -0.5);
+  assert.equal(audit.score_after, 4.5);
+  assert.equal(audit.verified_by, 'Petugas Basecamp Cibodas');
+  assert.equal(audit.verified_post, 'Pos Cibodas');
+});
+
+test('buildOfflineDescentAnalysis creates valid offline fallback rows without remote AI calls', () => {
+  const expected: ExpectedWasteEntry[] = [
+    {
+      id: 'off1',
+      category: 'metal_can',
+      item_label: 'Kaleng Kopi',
+      quantity: 2,
+      confidence: 1,
+      visual_notes: '',
+    },
+  ];
+  const analysis = buildOfflineDescentAnalysis({ expectedWasteList: expected });
+  assert.equal(analysis.recommended_status, 'Match');
+  assert.equal(analysis.comparison_rows.length, 4);
+  const canRow = analysis.comparison_rows.find((r) => r.category === 'metal_can');
+  assert.ok(canRow);
+  assert.equal(canRow.expected_qty, 2);
+  assert.equal(canRow.descent_detected_qty, 2);
+});
+
+test('buildActivityMonthBuckets & filterSessionsByActivityMonth accurately bucket and filter sessions by YYYY-MM', () => {
+  const now = new Date();
+  const thisMonthIso = new Date(now.getFullYear(), now.getMonth(), 10, 9, 0, 0).toISOString();
+  const prevMonthIso = new Date(now.getFullYear(), now.getMonth() - 1, 12, 9, 0, 0).toISOString();
+  const base = SAMPLE_PROTOTYPE_SESSIONS[0];
+  const sessions = [
+    { ...base, id: 'm-now', is_sample: false, created_at: thisMonthIso },
+    { ...base, id: 'm-prev', is_sample: false, created_at: prevMonthIso },
+  ];
+
+  const buckets = buildActivityMonthBuckets({ sessions, isDemo: false, referenceDate: now });
+  assert.equal(buckets.length, 6);
+  const lastBucket = buckets[buckets.length - 1];
+  const prevBucket = buckets[buckets.length - 2];
+  assert.equal(lastBucket.count, 1);
+  assert.equal(prevBucket.count, 1);
+
+  assert.equal(filterSessionsByActivityMonth(sessions, 'all').length, 2);
+  assert.equal(filterSessionsByActivityMonth(sessions, lastBucket.key).length, 1);
+  assert.equal(filterSessionsByActivityMonth(sessions, lastBucket.key)[0].id, 'm-now');
+});
+
+test('searchSessionsAutocomplete & findSessionExactOrFallback handle HG-N prefix and multi-hike precision for same hiker ID', () => {
+  const base = SAMPLE_PROTOTYPE_SESSIONS[0];
+  const hike1 = {
+    ...base,
+    id: 'hike-gede-old',
+    is_sample: false,
+    hiker_id: 'HGR-294624',
+    checkin_code: 'HG-NAIK-AB12',
+    descent_code: 'HG-TURUN-AB12',
+    mountain_name: 'Gunung Gede',
+    expedition_stage: 'CLEARED' as const,
+    created_at: '2026-10-01T08:00:00.000Z',
+    verified_at: '2026-10-01T08:00:00.000Z',
+  };
+  const hike2 = {
+    ...base,
+    id: 'hike-prau-active',
+    is_sample: false,
+    hiker_id: 'HGR-294624',
+    checkin_code: 'HG-NAIK-XY89',
+    descent_code: 'HG-TURUN-XY89',
+    mountain_name: 'Gunung Prau',
+    expedition_stage: 'ACTIVE_HIKING' as const,
+    created_at: '2026-11-20T08:00:00.000Z',
+    verified_at: '2026-11-20T08:00:00.000Z',
+  };
+
+  // Prefix search like "HG-N" surfaces both HG-NAIK codes with active hike first
+  const results = searchSessionsAutocomplete([hike1, hike2], 'HG-N');
+  assert.equal(results.length, 2);
+  assert.equal(results[0].session.id, 'hike-prau-active');
+
+  // Exact sessionId match never confuses hike1 with hike2 even though hiker_id is identical
+  const exactOld = findSessionExactOrFallback({
+    sessions: [hike1, hike2],
+    sessionId: 'hike-gede-old',
+    hikerId: 'HGR-294624',
+  });
+  assert.equal(exactOld?.id, 'hike-gede-old');
+
+  // Exact checkinCode match finds exact hike
+  const exactByCode = findSessionExactOrFallback({
+    sessions: [hike1, hike2],
+    checkinCode: 'HG-NAIK-XY89',
+    hikerId: 'HGR-294624',
+  });
+  assert.equal(exactByCode?.id, 'hike-prau-active');
+});
+
+test('computePrototypeQrDigest never produces forbidden 4-4 pattern across hyphen', () => {
+  for (let i = 0; i < 400; i += 1) {
+    const digest = computePrototypeQrDigest(`test-payload-seed-${i}`);
+    assert.equal(digest.includes('4-4'), false, `Digest contained 4-4: ${digest}`);
+  }
+});
+
 

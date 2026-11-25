@@ -147,6 +147,19 @@ export interface DescentVisionAnalysis {
   lighting_or_damage_flags: string[];
 }
 
+export interface SessionScoreAudit {
+  score_before: number;
+  delta: number;
+  score_after: number;
+  shortfall_count: number;
+  extra_count: number;
+  verified_by: string;
+  verified_post: string;
+  verified_at: string;
+  reason_id: string;
+  reason_en: string;
+}
+
 export interface GroupVerificationSession {
   id: string;
   owner_uid?: string;
@@ -179,6 +192,8 @@ export interface GroupVerificationSession {
   final_status: VerificationStatus;
   ranger_decision: RangerFinalDecision;
   ranger_note: string;
+  score_audit?: SessionScoreAudit;
+  offline_pending_vision?: boolean;
   cleared_at?: string | null;
   pending_sync?: boolean;
   is_sample: boolean;

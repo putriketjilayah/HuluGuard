@@ -1,3 +1,5 @@
+import { useAppLocale } from '../i18n/appLocale';
+
 interface HuluGuardLogoProps {
   size?: 'sm' | 'md' | 'lg';
   showSubtitle?: boolean;
@@ -13,12 +15,14 @@ export function HuluGuardLogo({
   tone = 'light',
   compactMarkOnly = false,
 }: HuluGuardLogoProps) {
+  const { tr } = useAppLocale();
+
   const markSize =
     size === 'lg'
-      ? 'h-20 w-20 sm:h-24 sm:w-24'
+      ? 'h-16 w-16 sm:h-20 sm:w-20'
       : size === 'sm'
-      ? 'h-12 w-12'
-      : 'h-14 w-14';
+      ? 'h-10 w-10 sm:h-11 sm:w-11'
+      : 'h-12 w-12 sm:h-14 sm:w-14';
 
   const titleSize =
     size === 'lg'
@@ -31,7 +35,7 @@ export function HuluGuardLogo({
   const subtitleColor = tone === 'dark' ? 'text-[#C8E3A6]' : 'text-[#5C6F63]';
 
   return (
-    <div className="inline-flex items-center gap-3 shrink-0">
+    <div className="inline-flex min-w-0 items-center gap-2.5 sm:gap-3">
       <img
         src={HULUGUARD_LOGO_SRC}
         alt="Logo resmi HuluGuard"
@@ -41,15 +45,15 @@ export function HuluGuardLogo({
       {!compactMarkOnly && (
         <div className="min-w-0">
           <span
-            className={`block font-extrabold leading-none tracking-tight whitespace-nowrap ${titleSize} ${titleColor}`}
+            className={`block font-extrabold leading-none tracking-[-0.025em] whitespace-nowrap ${titleSize} ${titleColor}`}
           >
             HuluGuard
           </span>
           {showSubtitle && (
             <span
-              className={`mt-1 block text-[10px] font-semibold uppercase tracking-[0.14em] whitespace-nowrap ${subtitleColor}`}
+              className={`mt-1 block text-[11px] font-semibold leading-snug tracking-[0.01em] break-words ${subtitleColor}`}
             >
-              Jaga Alam, Jaga Langkah
+              {tr('Menjaga Alam, Merawat Masa Depan.', 'Protecting Nature, Nurturing the Future.')}
             </span>
           )}
         </div>

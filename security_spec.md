@@ -13,6 +13,8 @@
   - Can update `hikes/{hikeId}` for check-in verification (`ACTIVE_HIKING`), descent finalization (`CLEARED`), `exitPost`, `finalStatus`, `rangerDecision`, and `rangerNote`.
   - Can create/pin `'announcement'` (`Pengumuman Basecamp`) in `community_posts`.
   - Can update Trust Score fields (`trustScore`, `verifiedHikesCount`, `plusOneCount`, `reviewViolationCount`) on a hiker's public profile upon descent verification.
+- **Verified Admin / Dual-Portal Operator**:
+  - Identified via verified admin email claim (`request.auth.token.email == 'putriketjilayah@gmail.com' && request.auth.token.email_verified == true`), permitted to switch their own active portal role between `PENDAKI` and `PETUGAS` for basecamp administration and verification testing while regular users cannot self-escalate their role.
 - **PII Isolation**:
   - `email`, `phone`, `emergencyContact` are stored strictly in `/users/{userId}/private/info` readable and writable ONLY by `isOwner(userId)`.
   - Public `/users/{userId}` and `/hikes/{hikeId}` contain zero email addresses or phone numbers.

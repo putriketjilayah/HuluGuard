@@ -2,6 +2,7 @@ import {
   GoogleAuthProvider,
   createUserWithEmailAndPassword,
   onAuthStateChanged,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -34,6 +35,7 @@ import type {
   PrototypeAuthSession,
   PrototypeUserRole,
   StewardLeaderboardEntry,
+  VerificationStatus,
 } from '../types/prototype';
 import { compressDataUrlForCloud } from '../utils/imageCapture';
 import { SAMPLE_STEWARDS_LEADERBOARD } from '../utils/prototypeDomain';
@@ -52,7 +54,7 @@ function mapFirebaseAuthErrorMessage(err: unknown): {
       code,
       isProviderDisabled: true,
       message:
-        'Metode Email/Password belum diaktifkan di Firebase Console. Gunakan Masuk dengan Google atau Akses Cepat Demo.',
+        'Metode Email/Password belum aktif di server autentikasi. Gunakan Masuk dengan Google atau Akses Cepat Demo.',
     };
   }
   if (code === 'auth/invalid-credential' || code === 'auth/wrong-password') {
@@ -90,11 +92,35 @@ function mapFirebaseAuthErrorMessage(err: unknown): {
       message: 'Format alamat email tidak valid.',
     };
   }
-  if (code === 'auth/popup-closed-by-user') {
+  if (code === 'auth/popup-blocked') {
     return {
       code,
       isProviderDisabled: false,
-      message: 'Jendela masuk Google ditutup sebelum selesai.',
+      message:
+        'Pop-up Google diblokir oleh browser. Izinkan pop-up untuk situs ini lalu ketuk Masuk dengan Google lagi.',
+    };
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return {
+      code,
+      isProviderDisabled: false,
+      message:
+        'Proses masuk Google dibatalkan sebelum selesai. Ketuk Masuk dengan Google lagi jika ingin melanjutkan.',
+    };
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return {
+      code,
+      isProviderDisabled: false,
+      message:
+        'Domain ini belum terdaftar untuk Google Sign-In. Tambahkan domain di pengaturan autentikasi atau gunakan Email / Demo.',
+    };
+  }
+  if (code === 'auth/too-many-requests') {
+    return {
+      code,
+      isProviderDisabled: false,
+      message: 'Terlalu banyak percobaan masuk. Tunggu beberapa saat lalu coba lagi.',
     };
   }
   if (code === 'auth/network-request-failed') {
@@ -107,7 +133,7 @@ function mapFirebaseAuthErrorMessage(err: unknown): {
   return {
     code,
     isProviderDisabled: false,
-    message: 'Gagal autentikasi akun. Coba lagi atau gunakan akses offline/demo.',
+    message: 'Gagal autentikasi akun. Periksa koneksi lalu coba lagi.',
   };
 }
 
@@ -131,11 +157,41 @@ export async function signOutFromFirebase(): Promise<void> {
   }
 }
 
+export async function sendPasswordResetFirebase(
+  email: string
+): Promise<{ ok: boolean; message: string }> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    return {
+      ok: false,
+      message: 'Masukkan alamat email yang valid terlebih dahulu untuk mengirim tautan reset kata sandi.',
+    };
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      ok: false,
+      message: 'Tidak ada koneksi internet. Sambungkan internet untuk mengirim email reset kata sandi.',
+    };
+  }
+  try {
+    await sendPasswordResetEmail(auth, cleanEmail);
+    return {
+      ok: true,
+      message: `Tautan atur ulang kata sandi telah dikirim ke ${cleanEmail}. Periksa kotak masuk atau folder spam.`,
+    };
+  } catch (err) {
+    const mapped = mapFirebaseAuthErrorMessage(err);
+    return { ok: false, message: mapped.message };
+  }
+}
+
 export async function syncUserProfileToFirestore(
   session: PrototypeAuthSession
-): Promise<void> {
+): Promise<boolean> {
   const uid = auth.currentUser?.uid || session.firebase_uid;
-  if (!uid || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+  if (!uid || !auth.currentUser || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return false;
+  }
 
   const nowIso = new Date().toISOString();
   const userPath = `users/${uid}`;
@@ -144,14 +200,23 @@ export async function syncUserProfileToFirestore(
   try {
     const userDocRef = doc(db, 'users', uid);
     const existingSnap = await getDoc(userDocRef);
+    const existingData = existingSnap.exists() ? existingSnap.data() : null;
     const existingCreatedAt =
-      existingSnap.exists() && typeof existingSnap.data().createdAt === 'string'
-        ? (existingSnap.data().createdAt as string)
+      existingData && typeof existingData.createdAt === 'string'
+        ? (existingData.createdAt as string)
         : nowIso;
+    const preservedHikerId =
+      session.hiker_id ||
+      (existingData && typeof existingData.hikerId === 'string' && existingData.hikerId) ||
+      `HGR-${deterministicHex6(`PENDAKI:${session.email}`)}`;
+    const preservedPostName =
+      session.post_name ||
+      (existingData && typeof existingData.postName === 'string' && existingData.postName) ||
+      '';
 
     await setDoc(userDocRef, {
       uid,
-      hikerId: session.hiker_id ?? '',
+      hikerId: preservedHikerId.slice(0, 40),
       displayName: session.display_name.slice(0, 120),
       role: session.role,
       trustScore: Math.max(0, Math.min(5, Number(session.trust_score ?? 5.0))),
@@ -159,7 +224,7 @@ export async function syncUserProfileToFirestore(
       plusOneCount: Math.max(0, Math.round(session.plus_one_count ?? 0)),
       reviewViolationCount: Math.max(0, Math.round(session.review_violation_count ?? 0)),
       bio: (session.bio ?? '').slice(0, 220),
-      postName: (session.post_name ?? '').slice(0, 120),
+      postName: preservedPostName.slice(0, 120),
       city: (session.city ?? '').slice(0, 120),
       isDemo: Boolean(session.is_demo),
       createdAt: existingCreatedAt,
@@ -173,30 +238,96 @@ export async function syncUserProfileToFirestore(
       notifyDiscrepancy: Boolean(session.notify_discrepancy ?? true),
       updatedAt: nowIso,
     });
+    return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `${userPath} | ${privatePath}`);
+    return false;
   }
 }
 
-async function buildSessionFromFirebaseUser(
+export function subscribeToUserProfileFromFirestore(
+  uid: string,
+  onProfileUpdate: (updates: Partial<PrototypeAuthSession>) => void
+): Unsubscribe | null {
+  if (!uid || !auth.currentUser) return null;
+
+  const unsubPublic = onSnapshot(
+    doc(db, 'users', uid),
+    (snap) => {
+      if (!snap.exists()) return;
+      const d = snap.data();
+      const updates: Partial<PrototypeAuthSession> = {};
+      if (typeof d.displayName === 'string' && d.displayName.trim()) {
+        updates.display_name = d.displayName.trim();
+      }
+      if (typeof d.hikerId === 'string' && d.hikerId.trim()) {
+        updates.hiker_id = d.hikerId.trim();
+      }
+      if (typeof d.bio === 'string') updates.bio = d.bio;
+      if (typeof d.city === 'string') updates.city = d.city;
+      if (typeof d.postName === 'string' && d.postName.trim()) {
+        updates.post_name = d.postName.trim();
+      }
+      if (typeof d.trustScore === 'number') updates.trust_score = d.trustScore;
+      if (typeof d.verifiedHikesCount === 'number') {
+        updates.verified_hikes_count = d.verifiedHikesCount;
+      }
+      if (typeof d.plusOneCount === 'number') updates.plus_one_count = d.plusOneCount;
+      if (typeof d.reviewViolationCount === 'number') {
+        updates.review_violation_count = d.reviewViolationCount;
+      }
+      onProfileUpdate(updates);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, `users/${uid}`);
+    }
+  );
+
+  const unsubPrivate = onSnapshot(
+    doc(db, 'users', uid, 'private', 'info'),
+    (snap) => {
+      if (!snap.exists()) return;
+      const p = snap.data();
+      const updates: Partial<PrototypeAuthSession> = {};
+      if (typeof p.phone === 'string') updates.phone = p.phone;
+      if (typeof p.emergencyContact === 'string') {
+        updates.emergency_contact = p.emergencyContact;
+      }
+      if (typeof p.notifyDiscrepancy === 'boolean') {
+        updates.notify_discrepancy = p.notifyDiscrepancy;
+      }
+      onProfileUpdate(updates);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, `users/${uid}/private/info`);
+    }
+  );
+
+  return () => {
+    unsubPublic();
+    unsubPrivate();
+  };
+}
+
+export async function buildSessionFromFirebaseUser(
   fbUser: FirebaseUser,
   requestedRole: PrototypeUserRole,
   fallbackName?: string,
-  isDemo = false
+  isDemo = false,
+  preserveExistingRoleIfPresent = false
 ): Promise<PrototypeAuthSession> {
   const email = (fbUser.email ?? `${fbUser.uid}@huluguard.id`).toLowerCase();
   let resolvedRole: PrototypeUserRole = requestedRole;
+  let existingRemoteRole: PrototypeUserRole | null = null;
   let resolvedName =
     fallbackName?.trim() || fbUser.displayName?.trim() || deriveNameFromEmail(email, requestedRole);
-  let hikerId =
-    requestedRole === 'PENDAKI'
-      ? `HGR-${deterministicHex6(`PENDAKI:${email}`)}`
-      : undefined;
-  let postName = requestedRole === 'PETUGAS' ? 'Pos Basecamp Cibodas' : undefined;
+  let hikerId = `HGR-${deterministicHex6(`PENDAKI:${email}`)}`;
+  let postName = 'Pos Basecamp Cibodas';
   let bio = '';
   let city = '';
   let phone = '';
   let emergencyContact = '';
+  let notifyDiscrepancy = true;
   let trustScore = isDemo && requestedRole === 'PENDAKI' ? 4.9 : 5.0;
   let verifiedHikesCount = isDemo && requestedRole === 'PENDAKI' ? 12 : 0;
   let plusOneCount = isDemo && requestedRole === 'PENDAKI' ? 3 : 0;
@@ -207,7 +338,10 @@ async function buildSessionFromFirebaseUser(
     if (publicSnap.exists()) {
       const data = publicSnap.data();
       if (data.role === 'PENDAKI' || data.role === 'PETUGAS') {
-        resolvedRole = data.role;
+        existingRemoteRole = data.role;
+        if (preserveExistingRoleIfPresent) {
+          resolvedRole = data.role;
+        }
       }
       if (typeof data.displayName === 'string' && data.displayName.trim()) {
         resolvedName = data.displayName.trim();
@@ -232,6 +366,9 @@ async function buildSessionFromFirebaseUser(
       const pData = privSnap.data();
       if (typeof pData.phone === 'string') phone = pData.phone;
       if (typeof pData.emergencyContact === 'string') emergencyContact = pData.emergencyContact;
+      if (typeof pData.notifyDiscrepancy === 'boolean') {
+        notifyDiscrepancy = pData.notifyDiscrepancy;
+      }
     }
   } catch {
     // Offline or first login continues with resolved defaults
@@ -245,19 +382,20 @@ async function buildSessionFromFirebaseUser(
     isDemo,
   });
 
-  const session: PrototypeAuthSession = {
+  const candidateSession: PrototypeAuthSession = {
     ...localMerged,
     firebase_uid: fbUser.uid,
     user_id: fbUser.uid,
     role: resolvedRole,
-    hiker_id: resolvedRole === 'PENDAKI' ? hikerId ?? localMerged.hiker_id : undefined,
+    hiker_id: hikerId ?? localMerged.hiker_id,
     display_name: resolvedName,
     email,
     bio: bio || localMerged.bio,
     city: city || localMerged.city,
     phone: phone || localMerged.phone,
     emergency_contact: emergencyContact || localMerged.emergency_contact,
-    post_name: resolvedRole === 'PETUGAS' ? postName ?? 'Pos Basecamp Cibodas' : undefined,
+    post_name: resolvedRole === 'PETUGAS' ? postName || 'Pos Basecamp Cibodas' : postName,
+    notify_discrepancy: notifyDiscrepancy,
     trust_score: trustScore,
     verified_hikes_count: verifiedHikesCount,
     plus_one_count: plusOneCount,
@@ -265,16 +403,31 @@ async function buildSessionFromFirebaseUser(
     is_demo: isDemo,
   };
 
-  await savePersistedPrototypeAuth(session);
-  await syncUserProfileToFirestore(session);
-  return session;
+  // Attempt cloud sync with requested role; if security rules restrict switching role on a non-admin account,
+  // gracefully respect the registered Firestore role so subsequent queries never fail with permission-denied.
+  const synced = await syncUserProfileToFirestore(candidateSession);
+  const finalSession: PrototypeAuthSession =
+    !synced && existingRemoteRole && existingRemoteRole !== resolvedRole
+      ? { ...candidateSession, role: existingRemoteRole }
+      : candidateSession;
+
+  await savePersistedPrototypeAuth(finalSession);
+  return finalSession;
 }
 
 export async function loginWithGoogleFirebase(
   role: PrototypeUserRole
 ): Promise<{ ok: true; session: PrototypeAuthSession } | { ok: false; message: string }> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      ok: false,
+      message:
+        'Masuk dengan Google memerlukan koneksi internet. Sambungkan internet atau gunakan akses email/demo offline.',
+    };
+  }
   try {
     const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
     const cred = await signInWithPopup(auth, provider);
     const session = await buildSessionFromFirebaseUser(cred.user, role);
     return { ok: true, session };
@@ -330,8 +483,6 @@ export async function loginWithEmailFirebase(params: {
     return { ok: true, session };
   } catch (err) {
     const mapped = mapFirebaseAuthErrorMessage(err);
-    // For preset Demo accounts or if Email/Password is not enabled in console yet,
-    // keep Demo quick presets functional locally while showing clear guidance for custom forms.
     if (params.isDemo || mapped.isProviderDisabled || mapped.code === 'auth/network-request-failed') {
       const demoTemplate = DEMO_PROTOTYPE_ACCOUNTS[params.role];
       const localSession = await resolveLocalPrototypeAuth({
@@ -347,7 +498,7 @@ export async function loginWithEmailFirebase(params: {
         session: localSession,
         usedOfflineFallback: true,
         message: mapped.isProviderDisabled
-          ? 'Mode lokal aktif (aktifkan Email/Password di Firebase Console untuk sinkronisasi akun email).'
+          ? 'Mode lokal aktif. Untuk sinkronisasi lintas perangkat penuh, gunakan Masuk dengan Google.'
           : undefined,
       };
     }
@@ -377,7 +528,6 @@ function serializeSessionForCloud(
   };
   let payloadJson = JSON.stringify(payloadObj);
   if (payloadJson.length > 600_000) {
-    // Safety trim if user uploaded 6 large photos so Firestore 1MB limit is never breached
     payloadObj.checkin_photo_urls = compressedCheckinUrls.slice(0, 2);
     payloadObj.checkin_photo_url = payloadObj.checkin_photo_urls[0] ?? null;
     payloadObj.descent_photo_urls = compressedDescentUrls.slice(0, 2);
@@ -481,7 +631,7 @@ export function subscribeToHikesFromFirestore(
               parsed.push({ ...session, pending_sync: false, is_sample: false });
             }
           } catch {
-            // Skip malformed JSON
+            // Skip malformed payload
           }
         }
       });
@@ -493,12 +643,21 @@ export function subscribeToHikesFromFirestore(
   );
 }
 
+function statusScoreDelta(status: VerificationStatus): number {
+  if (status === 'Plus-One') return 0.15;
+  if (status === 'Review') return -0.5;
+  return 0.05;
+}
+
 /**
- * Updates the hiker's Trust Score document in Firestore after an Officer verifies descent.
+ * Updates the hiker's Trust Score document in Firestore after an Officer verifies or edits descent.
+ * Handles edit-verification cleanly without double-counting hikes or score deltas.
  */
 export async function updateHikerTrustScoreInFirestore(params: {
   ownerUid?: string;
-  finalStatus: 'Match' | 'Review' | 'Plus-One';
+  finalStatus: VerificationStatus;
+  previousFinalStatus?: VerificationStatus;
+  wasAlreadyCleared?: boolean;
 }): Promise<void> {
   if (!params.ownerUid || !auth.currentUser || (typeof navigator !== 'undefined' && !navigator.onLine)) {
     return;
@@ -513,25 +672,33 @@ export async function updateHikerTrustScoreInFirestore(params: {
     const prevPlus = typeof data.plusOneCount === 'number' ? data.plusOneCount : 0;
     const prevReview = typeof data.reviewViolationCount === 'number' ? data.reviewViolationCount : 0;
 
-    let nextScore = prevScore;
+    let nextHikes = prevHikes;
     let nextPlus = prevPlus;
     let nextReview = prevReview;
+    let deltaToApply = statusScoreDelta(params.finalStatus);
+
+    if (params.wasAlreadyCleared && params.previousFinalStatus) {
+      // Reverse previous verdict counters & delta before applying updated verdict
+      if (params.previousFinalStatus === 'Plus-One') nextPlus = Math.max(0, nextPlus - 1);
+      if (params.previousFinalStatus === 'Review') nextReview = Math.max(0, nextReview - 1);
+      deltaToApply = statusScoreDelta(params.finalStatus) - statusScoreDelta(params.previousFinalStatus);
+    } else {
+      nextHikes = prevHikes + 1;
+    }
 
     if (params.finalStatus === 'Plus-One') {
       nextPlus += 1;
-      nextScore = Math.min(5.0, Math.round((prevScore + 0.15) * 10) / 10);
     } else if (params.finalStatus === 'Review') {
       nextReview += 1;
-      nextScore = Math.max(0.0, Math.round((prevScore - 0.5) * 10) / 10);
-    } else {
-      nextScore = Math.min(5.0, Math.round((prevScore + 0.05) * 10) / 10);
     }
+
+    const nextScore = Math.max(0.0, Math.min(5.0, Math.round((prevScore + deltaToApply) * 10) / 10));
 
     await setDoc(
       doc(db, 'users', params.ownerUid),
       {
         trustScore: nextScore,
-        verifiedHikesCount: prevHikes + 1,
+        verifiedHikesCount: nextHikes,
         plusOneCount: nextPlus,
         reviewViolationCount: nextReview,
         updatedAt: new Date().toISOString(),
